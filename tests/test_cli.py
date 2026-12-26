@@ -58,6 +58,7 @@ def test_snapshot_help_and_attachment_options_are_registered() -> None:
     assert "after" in parameter_names
     assert "before" in parameter_names
     assert "last_days" in parameter_names
+    assert "timezone" in parameter_names
 
 
 def test_range_help_and_date_options_are_registered() -> None:
@@ -71,6 +72,7 @@ def test_range_help_and_date_options_are_registered() -> None:
     assert "after" in parameter_names
     assert "before" in parameter_names
     assert "last_days" in parameter_names
+    assert "timezone" in parameter_names
     assert "query" in parameter_names
     assert "label_ids" in parameter_names
 

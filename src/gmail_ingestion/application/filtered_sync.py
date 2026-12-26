@@ -10,6 +10,7 @@ from pyingestkit.artifacts.base import ArtifactStore
 from gmail_ingestion.api import GmailApiClient
 from gmail_ingestion.auth.provider import GmailOAuthProvider
 from gmail_ingestion.domain import GmailFilter
+from gmail_ingestion.domain.filter import DEFAULT_TIMEZONE
 
 from .full_sync import FullMessageSnapshot, FullSnapshotResult
 
@@ -76,4 +77,5 @@ class FilteredMessageSnapshot:
             resolution_timestamp=(
                 date_range.resolution_timestamp if date_range is not None else None
             ),
+            timezone=date_range.timezone if date_range is not None else DEFAULT_TIMEZONE,
         )

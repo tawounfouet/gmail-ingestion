@@ -23,6 +23,7 @@ from gmail_ingestion.api import (
 from gmail_ingestion.auth.provider import GmailOAuthProvider
 from gmail_ingestion.control import MessageDiscoveryQueue
 from gmail_ingestion.domain import GmailFilter, MessageFetchStatus
+from gmail_ingestion.domain.filter import DEFAULT_TIMEZONE
 from gmail_ingestion.manifest import GmailRunManifest, ManifestIssue, ManifestWriter
 from gmail_ingestion.persistence import RawMessageWriter
 
@@ -132,6 +133,7 @@ class FullMessageSnapshot:
         before: date | None = None,
         last_days: int | None = None,
         resolution_timestamp: datetime | None = None,
+        timezone: str = DEFAULT_TIMEZONE,
     ) -> FullSnapshotResult:
         """Run or resume a full Gmail snapshot through MIME/attachment analysis."""
         if not 1 <= max_results <= 500:
@@ -156,6 +158,7 @@ class FullMessageSnapshot:
             after=after,
             before=before,
             last_days=last_days,
+            timezone=timezone,
             resolution_timestamp=(
                 resolution_timestamp or started_at if last_days is not None else None
             ),

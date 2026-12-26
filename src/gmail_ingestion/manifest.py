@@ -227,8 +227,8 @@ class ManifestWriter:
         requested_filter = payload.get("requested_filter")
         if isinstance(requested_filter, dict):
             requested_expected = active_filter.requested_payload()
-            for key in ("after", "before", "last_days"):
-                if requested_filter.get(key) != requested_expected[key]:
+            for key in ("after", "before", "last_days", "timezone"):
+                if requested_filter.get(key) != requested_expected.get(key):
                     raise ValueError(
                         f"Cannot resume run {run_id}: setting {key!r} differs from the manifest"
                     )
