@@ -301,7 +301,7 @@ def test_date_range_compiles_exact_gmail_query() -> None:
     assert gmail_filter.scope_kind == "range"
     assert (
         gmail_filter.effective_query
-        == "has:attachment after:2026/10/01 before:2026/10/24"
+        == "has:attachment after:1790812800 before:1792800000"
     )
     assert gmail_filter.requested_payload()["after"] == "2026-10-01"
     assert gmail_filter.requested_payload()["before"] == "2026-10-24"
@@ -316,7 +316,7 @@ def test_last_days_is_frozen_against_resolution_timestamp() -> None:
         resolution_timestamp=resolved_at,
     )
 
-    assert gmail_filter.effective_query == "after:2026/10/18"
+    assert gmail_filter.effective_query == "after:1792281600"
     assert gmail_filter.requested_payload()["last_days"] == 7
     assert gmail_filter.effective_payload()["resolved_after"] == "2026-10-18"
     assert (
@@ -356,7 +356,7 @@ def test_range_snapshot_combines_query_labels_dates_and_manifest(tmp_path: Path)
         label_ids=("IMPORTANT",),
     )
 
-    expected_q = "has:attachment after:2026/10/01 before:2026/10/24"
+    expected_q = "has:attachment after:1790812800 before:1792800000"
     assert len(backend.calls) == 2
     assert all(call["query"] == expected_q for call in backend.calls)
     assert all(call["label_ids"] == ("IMPORTANT",) for call in backend.calls)
@@ -423,3 +423,55 @@ def test_resume_rejects_changed_relative_range(tmp_path: Path) -> None:
             client_factory=_factory(_Backend()),
             retry_sleep=lambda _: None,
         ).run(run_id=run_id, last_days=30)
+
+
+def test_date_bounds_are_midnight_in_the_requested_timezone() -> None:
+    gmail_filter = GmailFilter.from_values(
+        after=date(2026, 10, 1), before=date(2026, 10, 26), timezone="Europe/Paris"
+    )
+
+    # Paris is two hours ahead of UTC on October 1st, one hour after October 25th.
+    start = int(datetime(2026, 9, 30, 22, tzinfo=UTC).timestamp())
+    end = int(datetime(2026, 10, 25, 23, tzinfo=UTC).timestamp())
+    assert gmail_filter.effective_query == f"after:{start} before:{end}"
+    assert gmail_filter.requested_payload()["timezone"] == "Europe/Paris"
+    assert gmail_filter.effective_payload()["resolved_after"] == "2026-10-01"
+
+
+def test_last_days_counts_days_of_the_requested_timezone() -> None:
+    gmail_filter = GmailFilter.from_values(
+        last_days=1,
+        resolution_timestamp=datetime(2026, 10, 9, 22, 30, tzinfo=UTC),
+        timezone="Europe/Paris",
+    )
+
+    # Already October 10th in Paris.
+    assert gmail_filter.effective_payload()["resolved_after"] == "2026-10-09"
+
+
+def test_unknown_timezone_is_refused() -> None:
+    with pytest.raises(ValueError, match="Unknown timezone 'Mars/Olympus'"):
+        DateRange(last_days=1, timezone="Mars/Olympus")
+
+
+@pytest.mark.parametrize("previous", ["Europe/Paris", None])
+def test_resume_rejects_another_timezone(tmp_path: Path, previous: str | None) -> None:
+    store = LocalArtifactStore(tmp_path / "artifacts")
+    snapshot = FullMessageSnapshot(
+        _Provider(tmp_path / "credentials"),
+        store,
+        client_factory=_factory(_Backend()),
+        retry_sleep=lambda _: None,
+    )
+    run_id = UUID("00000000-0000-0000-0000-000000000312")
+    first = snapshot.run(
+        run_id=run_id, after=date(2026, 10, 1), timezone=previous or "Europe/Paris"
+    )
+    if previous is None:  # Run started before 0.5.0rc9, with dates read by Gmail as Pacific.
+        path = Path(first.manifest_path)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        del payload["requested_filter"]["timezone"]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="setting 'timezone' differs"):
+        snapshot.run(run_id=run_id, after=date(2026, 10, 1))

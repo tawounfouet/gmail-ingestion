@@ -6,6 +6,7 @@ from typing import Annotated
 import typer
 
 from gmail_ingestion.config import default_credential_dir
+from gmail_ingestion.domain.filter import DEFAULT_TIMEZONE
 
 from .snapshot import snapshot_command
 
@@ -32,16 +33,23 @@ def range_command(
     ] = _DEFAULT_ARTIFACT_ROOT,
     after: Annotated[
         str | None,
-        typer.Option("--after", help="Gmail lower date bound as YYYY-MM-DD."),
+        typer.Option("--after", help="Lower date bound as YYYY-MM-DD, from midnight."),
     ] = None,
     before: Annotated[
         str | None,
-        typer.Option("--before", help="Gmail upper date bound as YYYY-MM-DD."),
+        typer.Option("--before", help="Upper date bound as YYYY-MM-DD, that day excluded."),
     ] = None,
     last_days: Annotated[
         int | None,
         typer.Option("--last-days", min=1, help="Freeze a relative lower bound at run start."),
     ] = None,
+    timezone: Annotated[
+        str,
+        typer.Option(
+            "--timezone",
+            help="IANA timezone of the date bounds, e.g. Europe/Paris.",
+        ),
+    ] = DEFAULT_TIMEZONE,
     query: Annotated[
         str | None,
         typer.Option("--query", help="Optional Gmail-native query combined with the date range."),
@@ -100,6 +108,7 @@ def range_command(
         after=after,
         before=before,
         last_days=last_days,
+        timezone=timezone,
         max_results=max_results,
         max_workers=max_workers,
         max_attempts=max_attempts,

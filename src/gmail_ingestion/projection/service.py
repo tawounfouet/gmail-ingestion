@@ -40,6 +40,7 @@ class ProjectionFoundationService:
         input_checkpoint_history_id: str,
         projected_checkpoint_history_id: str,
         created_at: datetime | None = None,
+        from_baseline: bool = False,
     ) -> ProjectionPlan:
         """Plan one deterministic projection from the current published frontier."""
         current = self.store.load_current(account_id)
@@ -51,6 +52,7 @@ class ProjectionFoundationService:
             projected_checkpoint_history_id=projected_checkpoint_history_id,
             current_pointer=current,
             created_at=created_at,
+            from_baseline=from_baseline,
         )
 
     def create_candidate(

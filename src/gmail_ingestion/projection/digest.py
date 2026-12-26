@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -30,6 +30,25 @@ def logical_projection_digest(
     table_names: Sequence[str] = MESSAGE_PROJECTION_TABLES,
 ) -> str:
     """Hash canonical logical rows independently of physical Parquet ordering."""
+
+    def ordered(name: str) -> Iterable[Mapping[str, Any]]:
+        keys = TABLE_SORT_KEYS[name]
+        return sorted(
+            tables.get(name, ()),
+            key=lambda row: tuple(
+                str(_json_value(row.get(field)) or "") for field in keys
+            ),
+        )
+
+    return streamed_projection_digest(ordered, table_names=table_names)
+
+
+def streamed_projection_digest(
+    read_rows: Callable[[str], Iterable[Mapping[str, Any]]],
+    *,
+    table_names: Sequence[str],
+) -> str:
+    """Hash tables whose rows are read one by one, already in canonical order."""
     # Reproduce json.dumps(canonical, sort_keys=True, separators=(",", ":"),
     # ensure_ascii=False) byte for byte without constructing a multi-GB
     # canonical payload or serializing every table at once.
@@ -40,14 +59,7 @@ def logical_projection_digest(
             digest.update(b",")
         digest.update(_compact_json(name).encode("utf-8"))
         digest.update(b":[")
-        keys = TABLE_SORT_KEYS[name]
-        ordered = sorted(
-            tables.get(name, ()),
-            key=lambda row: tuple(
-                str(_json_value(row.get(field)) or "") for field in keys
-            ),
-        )
-        for row_index, row in enumerate(ordered):
+        for row_index, row in enumerate(read_rows(name)):
             if row_index:
                 digest.update(b",")
             canonical_row = {

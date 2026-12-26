@@ -54,6 +54,7 @@ class GmailRunManifest:
     messages_discovered: int
     messages_fetched: int
     messages_failed: int
+    messages_unavailable: int = 0
     message_limit: int | None = None
     query: str | None = None
     label_ids: tuple[str, ...] = ()
@@ -123,6 +124,7 @@ class GmailRunManifest:
             "messages_discovered": self.messages_discovered,
             "messages_fetched": self.messages_fetched,
             "messages_failed": self.messages_failed,
+            "messages_unavailable": self.messages_unavailable,
             "mime_parts": self.mime_parts,
             "mime_messages_processed": self.mime_messages_processed,
             "mime_messages_failed": self.mime_messages_failed,
@@ -225,8 +227,8 @@ class ManifestWriter:
         requested_filter = payload.get("requested_filter")
         if isinstance(requested_filter, dict):
             requested_expected = active_filter.requested_payload()
-            for key in ("after", "before", "last_days"):
-                if requested_filter.get(key) != requested_expected[key]:
+            for key in ("after", "before", "last_days", "timezone"):
+                if requested_filter.get(key) != requested_expected.get(key):
                     raise ValueError(
                         f"Cannot resume run {run_id}: setting {key!r} differs from the manifest"
                     )

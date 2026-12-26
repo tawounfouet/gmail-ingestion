@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from functools import partial
 from threading import local
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid4
@@ -13,13 +14,28 @@ from uuid import UUID, uuid4
 from pyingestkit.artifacts.base import ArtifactStore
 from pyingestkit.retry import RetryPolicy
 
-from gmail_ingestion.api import GmailApiClient, GmailApiError, map_gmail_profile
+from gmail_ingestion.api import (
+    GmailApiClient,
+    GmailApiError,
+    GmailMessageNotFoundError,
+    map_gmail_profile,
+)
 from gmail_ingestion.auth.provider import GmailOAuthProvider
 from gmail_ingestion.control import MessageDiscoveryQueue
 from gmail_ingestion.domain import GmailFilter, MessageFetchStatus
+from gmail_ingestion.domain.filter import DEFAULT_TIMEZONE
 from gmail_ingestion.manifest import GmailRunManifest, ManifestIssue, ManifestWriter
 from gmail_ingestion.persistence import RawMessageWriter
 
+from .hydration import (
+    DEFAULT_MAX_ATTEMPTS,
+    AttachmentsApiProtocol,
+    SleepFn,
+    build_retry_policy,
+    call_gmail,
+    fetch_message,
+    store_message,
+)
 from .message_processing import (
     AttachmentClientProtocol,
     MessagePostProcessor,
@@ -48,7 +64,6 @@ class GmailClientProtocol(AttachmentClientProtocol, Protocol):
 
 
 ClientFactory = Callable[..., GmailApiClient]
-SleepFn = Callable[[float], None]
 
 _DEFAULT_QUEUE_CHECKPOINT_BATCH_SIZE = 1000
 _MAX_IN_FLIGHT_MULTIPLIER = 2
@@ -77,6 +92,7 @@ class FullSnapshotResult:
     manifest_status: str
     manifest_path: str
     resumed: bool
+    unavailable_count: int = 0
 
 
 class FullMessageSnapshot:
@@ -107,7 +123,7 @@ class FullMessageSnapshot:
         include_spam_trash: bool = False,
         max_results: int = 500,
         max_workers: int = 4,
-        max_attempts: int = 5,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         download_attachments: bool = False,
         max_attachment_bytes: int | None = None,
         message_limit: int | None = None,
@@ -117,6 +133,7 @@ class FullMessageSnapshot:
         before: date | None = None,
         last_days: int | None = None,
         resolution_timestamp: datetime | None = None,
+        timezone: str = DEFAULT_TIMEZONE,
     ) -> FullSnapshotResult:
         """Run or resume a full Gmail snapshot through MIME/attachment analysis."""
         if not 1 <= max_results <= 500:
@@ -141,6 +158,7 @@ class FullMessageSnapshot:
             after=after,
             before=before,
             last_days=last_days,
+            timezone=timezone,
             resolution_timestamp=(
                 resolution_timestamp or started_at if last_days is not None else None
             ),
@@ -154,9 +172,12 @@ class FullMessageSnapshot:
             gmail_filter=gmail_filter,
         )
 
+        retry = build_retry_policy(max_attempts, self.retry_sleep)
         resolved, credentials = self.provider.load(account_id)
         source_client = cast(GmailClientProtocol, self.client_factory(credentials=credentials))
-        profile = map_gmail_profile(resolved, source_client.get_profile())
+        profile = map_gmail_profile(
+            resolved, call_gmail(retry, source_client.get_profile)
+        )
         self.provider.store.verify_account_email(resolved, profile.email_address)
 
         queue: MessageDiscoveryQueue | None = None
@@ -189,6 +210,7 @@ class FullMessageSnapshot:
                 self._discover(
                     source_client,
                     queue,
+                    retry,
                     gmail_filter=gmail_filter,
                     max_results=max_results,
                     message_limit=message_limit,
@@ -203,7 +225,6 @@ class FullMessageSnapshot:
             if recovered_existing:
                 queue.persist()
 
-            retry = self._retry_policy(max_attempts)
             workers = _WorkerClientPool(self.client_factory, credentials)
             self._hydrate_pending(
                 queue,
@@ -245,7 +266,7 @@ class FullMessageSnapshot:
                 resumed=resumed,
                 processing=processing,
                 errors=errors,
-                warnings=processing.warnings,
+                warnings=_unavailable_message_issues(queue) + processing.warnings,
             )
             manifest_path = manifest_writer.write(final_manifest)
 
@@ -269,6 +290,7 @@ class FullMessageSnapshot:
                 manifest_status=status,
                 manifest_path=manifest_path,
                 resumed=resumed,
+                unavailable_count=queue.unavailable_count,
             )
         except Exception as exc:
             if queue is not None:
@@ -308,7 +330,7 @@ class FullMessageSnapshot:
         max_workers: int,
     ) -> None:
         pending = iter(queue.iter_pending())
-        in_flight: dict[Future[tuple[Mapping[str, Any], int]], str] = {}
+        in_flight: dict[Future[_FetchedMessage], str] = {}
         dirty = 0
         max_in_flight = max_workers * _MAX_IN_FLIGHT_MULTIPLIER
 
@@ -337,7 +359,11 @@ class FullMessageSnapshot:
                     for future in done:
                         message_id = in_flight.pop(future)
                         try:
-                            payload, attempts = future.result()
+                            fetched = future.result()
+                        except GmailMessageNotFoundError:
+                            # Deleted since discovery. History, read from the frontier
+                            # captured before discovery, reports the deletion as well.
+                            queue.mark_unavailable(message_id, attempts=1)
                         except MessageFetchFailure as exc:
                             queue.mark_failed(
                                 message_id,
@@ -346,8 +372,14 @@ class FullMessageSnapshot:
                                 error_message=str(exc),
                             )
                         else:
-                            writer.write(queue.run_id, message_id, payload)
-                            queue.mark_fetched(message_id, attempts=attempts)
+                            store_message(
+                                writer,
+                                queue.run_id,
+                                message_id,
+                                fetched.payload,
+                                fetched.bodies,
+                            )
+                            queue.mark_fetched(message_id, attempts=fetched.attempts)
 
                         dirty += 1
                         if dirty >= self.queue_checkpoint_batch_size:
@@ -368,6 +400,7 @@ class FullMessageSnapshot:
         self,
         client: GmailClientProtocol,
         queue: MessageDiscoveryQueue,
+        retry: RetryPolicy,
         *,
         gmail_filter: GmailFilter,
         max_results: int,
@@ -382,12 +415,16 @@ class FullMessageSnapshot:
         page_index = queue.pages_scanned if page_token is not None else 0
 
         while True:
-            page = client.messages.list_messages(
-                page_token=page_token,
-                max_results=max_results,
-                include_spam_trash=gmail_filter.include_spam_trash,
-                query=gmail_filter.effective_query,
-                label_ids=gmail_filter.canonical_label_ids,
+            page = call_gmail(
+                retry,
+                partial(
+                    client.messages.list_messages,
+                    page_token=page_token,
+                    max_results=max_results,
+                    include_spam_trash=gmail_filter.include_spam_trash,
+                    query=gmail_filter.effective_query,
+                    label_ids=gmail_filter.canonical_label_ids,
+                ),
             )
             refs = _message_refs(page)
             if message_limit is not None:
@@ -408,17 +445,6 @@ class FullMessageSnapshot:
 
             page_token = next_page_token
             page_index += 1
-
-    def _retry_policy(self, max_attempts: int) -> RetryPolicy:
-        kwargs: dict[str, Any] = {
-            "max_attempts": max_attempts,
-            "initial_delay_seconds": 1.0,
-            "max_delay_seconds": 30.0,
-            "jitter": True,
-        }
-        if self.retry_sleep is not None:
-            kwargs["sleep"] = self.retry_sleep
-        return RetryPolicy(**kwargs)
 
     def _manifest(
         self,
@@ -451,6 +477,7 @@ class FullMessageSnapshot:
             messages_discovered=len(queue.records),
             messages_fetched=queue.fetched_count,
             messages_failed=queue.failed_count,
+            messages_unavailable=queue.unavailable_count,
             message_limit=message_limit,
             query=gmail_filter.query,
             label_ids=gmail_filter.canonical_label_ids,
@@ -507,26 +534,46 @@ class _WorkerClientPool:
         return cast(GmailClientProtocol, existing)
 
 
+@dataclass(frozen=True, slots=True)
+class _FetchedMessage:
+    payload: Mapping[str, Any]
+    bodies: Mapping[str, str]
+    attempts: int
+
+
+class _CountingClient:
+    """Expose one worker client while counting messages.get attempts."""
+
+    def __init__(self, client: GmailClientProtocol) -> None:
+        self.attempts = 0
+        self._client = client
+
+    @property
+    def attachments(self) -> AttachmentsApiProtocol:
+        return self._client.attachments
+
+    @property
+    def messages(self) -> _CountingClient:
+        return self
+
+    def get_message(self, message_id: str, *, format: str = "full") -> Mapping[str, Any]:
+        self.attempts += 1
+        return self._client.messages.get_message(message_id, format=format)
+
+
 def _fetch_with_retry(
     workers: _WorkerClientPool,
     message_id: str,
     retry: RetryPolicy,
-) -> tuple[Mapping[str, Any], int]:
-    attempts = 0
-
-    def operation() -> Mapping[str, Any]:
-        nonlocal attempts
-        attempts += 1
-        return workers.get().messages.get_message(message_id, format="full")
-
+) -> _FetchedMessage:
+    client = _CountingClient(workers.get())
     try:
-        payload = retry.execute(
-            operation,
-            should_retry=lambda exc: isinstance(exc, GmailApiError),
-        )
+        payload, bodies = fetch_message(client, retry, message_id)
+    except GmailMessageNotFoundError:
+        raise
     except GmailApiError as exc:
-        raise MessageFetchFailure(message_id, attempts, exc) from exc
-    return payload, attempts
+        raise MessageFetchFailure(message_id, client.attempts, exc) from exc
+    return _FetchedMessage(payload, bodies, client.attempts)
 
 
 def _message_refs(page: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -564,6 +611,19 @@ def _message_fetch_issues(queue: MessageDiscoveryQueue) -> tuple[ManifestIssue, 
             )
         )
     return tuple(issues)
+
+
+def _unavailable_message_issues(queue: MessageDiscoveryQueue) -> tuple[ManifestIssue, ...]:
+    return tuple(
+        ManifestIssue(
+            scope="message",
+            code="MESSAGE_UNAVAILABLE",
+            message="Message was deleted from Gmail after it was discovered",
+            message_id=record.message_id,
+        )
+        for record in queue.records.values()
+        if record.fetch_status is MessageFetchStatus.UNAVAILABLE
+    )
 
 
 def _storage_paths(store: ArtifactStore, run_id: UUID) -> dict[str, str]:

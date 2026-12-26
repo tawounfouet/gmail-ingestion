@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid4
 
@@ -17,7 +18,10 @@ from gmail_ingestion.api import (
 )
 from gmail_ingestion.auth.provider import GmailOAuthProvider
 from gmail_ingestion.domain import (
+    SPAM_TRASH_LABEL_IDS,
     GmailCheckpoint,
+    GmailHistoryEvent,
+    GmailHistoryEventType,
     HistoryProcessingStatus,
     map_history_events,
 )
@@ -32,6 +36,16 @@ from gmail_ingestion.persistence import (
     RawMessageWriter,
 )
 from gmail_ingestion.sync import reduce_history_event
+
+from .hydration import (
+    DEFAULT_MAX_ATTEMPTS,
+    AttachmentsApiProtocol,
+    SleepFn,
+    build_retry_policy,
+    call_gmail,
+    fetch_message,
+    store_message,
+)
 
 _SUPPORTED_HISTORY_TYPES = (
     "messageAdded",
@@ -68,6 +82,7 @@ class MessagesApiProtocol(Protocol):
 class IncrementalClientProtocol(Protocol):
     history: HistoryApiProtocol
     messages: MessagesApiProtocol
+    attachments: AttachmentsApiProtocol
 
 
 ClientFactory = Callable[..., GmailApiClient]
@@ -107,7 +122,10 @@ class IncrementalHistorySync:
         *,
         receipt_store: GmailHistoryReceiptStore | None = None,
         client_factory: ClientFactory = GmailApiClient,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        retry_sleep: SleepFn | None = None,
     ) -> None:
+        self.retry = build_retry_policy(max_attempts, retry_sleep)
         self.provider = provider
         self.artifact_store = artifact_store
         self.checkpoint_store = checkpoint_store
@@ -233,6 +251,36 @@ class IncrementalHistorySync:
         seen_event_ids: set[str] = set()
         candidate_history_id: str | None = None
 
+        def ensure_raw(message_id: str, source_run_id: UUID | None = None) -> None:
+            """Guarantee that this run owns the message, or the proof that it is gone.
+
+            A projection only reads committed runs, so a message fetched by an interrupted
+            run has to be carried over when its History event is replayed here.
+            """
+            if message_id in hydrated_message_ids | reused_message_ids | unavailable_message_ids:
+                return
+            if message_writer.exists(actual_run_id, message_id):
+                reused_message_ids.add(message_id)
+                return
+            if (
+                source_run_id is not None
+                and source_run_id != actual_run_id
+                and message_writer.exists(source_run_id, message_id)
+            ):
+                message_writer.copy(source_run_id, actual_run_id, message_id)
+                reused_message_ids.add(message_id)
+                return
+            try:
+                payload, bodies = fetch_message(client, self.retry, message_id)
+            except GmailMessageNotFoundError:
+                mutation_writer.write_unavailable_message(
+                    actual_run_id, message_id, observed_at=datetime.now(UTC)
+                )
+                unavailable_message_ids.add(message_id)
+                return
+            store_message(message_writer, actual_run_id, message_id, payload, bodies)
+            hydrated_message_ids.add(message_id)
+
         try:
             while True:
                 page = history_writer.read_page(actual_run_id, page_index)
@@ -240,11 +288,15 @@ class IncrementalHistorySync:
                     reused_page_count += 1
                 else:
                     try:
-                        page = client.history.list_history(
-                            start_history_id=input_history_id,
-                            page_token=page_token,
-                            max_results=max_results,
-                            history_types=_SUPPORTED_HISTORY_TYPES,
+                        page = call_gmail(
+                            self.retry,
+                            partial(
+                                client.history.list_history,
+                                start_history_id=input_history_id,
+                                page_token=page_token,
+                                max_results=max_results,
+                                history_types=_SUPPORTED_HISTORY_TYPES,
+                            ),
                         )
                     except GmailHistoryExpiredError as exc:
                         self.checkpoint_store.invalidate(
@@ -309,12 +361,18 @@ class IncrementalHistorySync:
                         mapped_event.event_id,
                     )
                     event = persisted_event or mapped_event
+                    message_id = _message_to_hydrate(event)
 
                     if (
                         persisted_event is not None
                         and persisted_event.processing_status
                         is HistoryProcessingStatus.PROCESSED
                     ):
+                        if message_id is not None and not (
+                            message_writer.exists(actual_run_id, message_id)
+                            or mutation_writer.is_unavailable_message(actual_run_id, message_id)
+                        ):
+                            ensure_raw(message_id)
                         if self.receipt_store is not None:
                             self.receipt_store.mark_applied(
                                 persisted_event,
@@ -329,6 +387,8 @@ class IncrementalHistorySync:
                         else None
                     )
                     if receipt is not None:
+                        if message_id is not None:
+                            ensure_raw(message_id, receipt.source_run_id)
                         if persisted_event is None:
                             event_writer.write(event)
                         event_writer.write(
@@ -342,25 +402,8 @@ class IncrementalHistorySync:
 
                     reduction = reduce_history_event(event)
 
-                    if reduction.hydrate_message_id is not None:
-                        message_id = reduction.hydrate_message_id
-                        if (
-                            message_id not in hydrated_message_ids
-                            and message_id not in reused_message_ids
-                        ):
-                            if message_writer.exists(actual_run_id, message_id):
-                                reused_message_ids.add(message_id)
-                            else:
-                                try:
-                                    payload = client.messages.get_message(
-                                        message_id,
-                                        format="full",
-                                    )
-                                except GmailMessageNotFoundError:
-                                    unavailable_message_ids.add(message_id)
-                                else:
-                                    message_writer.write(actual_run_id, message_id, payload)
-                                    hydrated_message_ids.add(message_id)
+                    if message_id is not None:
+                        ensure_raw(message_id)
 
                     if reduction.tombstone is not None:
                         mutation_writer.write_tombstone(reduction.tombstone)
@@ -499,6 +542,20 @@ class IncrementalHistorySync:
                 ),
             )
             raise
+
+
+def _message_to_hydrate(event: GmailHistoryEvent) -> str | None:
+    """Return the message whose content this event makes necessary.
+
+    A snapshot leaves Spam and Trash out, so a message moved back from there is as new to
+    the local state as a freshly delivered one.
+    """
+    if event.event_type is GmailHistoryEventType.MESSAGE_ADDED or (
+        event.event_type is GmailHistoryEventType.LABEL_REMOVED
+        and event.label_id in SPAM_TRASH_LABEL_IDS
+    ):
+        return event.message_id
+    return None
 
 
 def _manifest_payload(

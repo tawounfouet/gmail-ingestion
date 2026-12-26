@@ -12,6 +12,10 @@ from pyingestkit.artifacts.naming import safe_component
 from pyingestkit.artifacts.raw import RawArtifact
 from pyingestkit.core.exceptions import StorageError
 
+from gmail_ingestion.normalization.text_bodies import with_text_bodies
+
+from .private_artifact_store import quarantine_unreadable
+
 _JOB_ID = "gmail.messages"
 
 
@@ -57,6 +61,9 @@ class RawMessageWriter:
         data = (
             json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, default=str) + "\n"
         ).encode("utf-8")
+        relative_path = f"raw/{safe_component(self._name(message_id))}"
+        if self._is_unreadable(run_id, message_id):
+            quarantine_unreadable(self.store, self.job_id, run_id, relative_path)
         return self.store.write_raw(
             self.job_id,
             run_id,
@@ -65,6 +72,58 @@ class RawMessageWriter:
             source_uri=f"gmail://users/me/messages/{message_id}?format=full",
             content_type="application/json",
         )
+
+    def write_bodies(
+        self, run_id: UUID, message_id: str, bodies: Mapping[str, str]
+    ) -> None:
+        """Persist text bodies that Gmail served apart, keyed by attachmentId.
+
+        They live beside the RAW message, which stays exactly as Gmail returned it.
+        """
+        self.store.write_json(
+            self.job_id,
+            run_id,
+            self._bodies_path(message_id),
+            {"message_id": message_id, "bodies": dict(bodies)},
+        )
+
+    def read_bodies(self, run_id: UUID, message_id: str) -> dict[str, str]:
+        """Return separately served text bodies, or an empty mapping."""
+        uri = self.store.uri_for(self.job_id, run_id, self._bodies_path(message_id))
+        try:
+            payload = json.loads(self.store.read_bytes(uri))
+        except StorageError:
+            return {}
+        except ValueError as exc:
+            raise ValueError(f"Separate bodies of {message_id!r} are not valid JSON") from exc
+        return cast(dict[str, str], payload["bodies"])
+
+    def read_complete(self, run_id: UUID, message_id: str) -> Mapping[str, Any]:
+        """Read a RAW message with its separately served text bodies put back in place."""
+        payload = self.read(run_id, message_id)
+        bodies = self.read_bodies(run_id, message_id)
+        return with_text_bodies(payload, bodies) if bodies else payload
+
+    def copy(self, source_run_id: UUID, target_run_id: UUID, message_id: str) -> None:
+        """Carry one message, bodies included, from an earlier run into this one."""
+        payload = self.read(source_run_id, message_id)
+        bodies = self.read_bodies(source_run_id, message_id)
+        if bodies:
+            self.write_bodies(target_run_id, message_id, bodies)
+        self.write(target_run_id, message_id, payload)
+
+    def _is_unreadable(self, run_id: UUID, message_id: str) -> bool:
+        try:
+            self.read(run_id, message_id)
+        except ValueError:
+            return True
+        except StorageError:
+            return False
+        return False
+
+    @staticmethod
+    def _bodies_path(message_id: str) -> str:
+        return f"bodies/{safe_component(f'message-{message_id}-bodies.json')}"
 
     @staticmethod
     def _name(message_id: str) -> str:

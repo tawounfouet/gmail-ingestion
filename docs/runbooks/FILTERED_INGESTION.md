@@ -37,7 +37,16 @@ gmail-ingest range \
   --before 2026-10-24
 ```
 
-The bounds are compiled to Gmail-native search syntax and recorded in the manifest.
+Each bound is midnight at the start of that day, so messages of October 24 are excluded. Days are
+UTC unless `--timezone` says otherwise:
+
+```bash
+gmail-ingest range --after 2026-10-01 --before 2026-10-24 --timezone Europe/Paris
+```
+
+The bounds are sent to Gmail in seconds, because
+[Gmail reads plain dates as midnight Pacific time](https://developers.google.com/gmail/api/guides/filtering).
+They are recorded in the manifest with their timezone.
 
 ## Relative date range
 
@@ -74,7 +83,7 @@ For a relative range, `effective_filter` also records the frozen resolution time
 ## Resume rule
 
 Resume is allowed only when the original run scope is preserved. Changing query, labels,
-Spam/Trash policy, absolute bounds or `last_days` rejects the resume.
+Spam/Trash policy, absolute bounds, `last_days` or timezone rejects the resume.
 
 ## Real Gmail qualification
 

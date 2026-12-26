@@ -202,3 +202,27 @@ def test_failed_candidate_is_persisted_without_advancing_current(tmp_path: Path)
     assert failed.state.failure_reason == "validation failed"
     assert failed.manifest.failure_reason == "validation failed"
     assert service.store.load_current(ACCOUNT_ID) is None
+
+
+def test_decoded_rows_equal_the_arrow_conversion() -> None:
+    from datetime import UTC, datetime
+
+    import pyarrow as pa
+
+    from gmail_ingestion.persistence.projection_dataset_store import decode_rows
+
+    table = pa.table(
+        {
+            "when": pa.array(
+                [datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=UTC), None],
+                pa.timestamp("us", tz="UTC"),
+            ),
+            "name": ["a", None],
+            "size": [1, 2],
+        }
+    )
+
+    rows = decode_rows(table)
+
+    assert rows == table.to_pylist()
+    assert rows[0]["when"].isoformat() == "2026-01-02T03:04:05.678901+00:00"

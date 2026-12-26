@@ -4,13 +4,13 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
-from pyingestkit.artifacts.filesystem import LocalArtifactStore
 
 from gmail_ingestion.api import GmailApiError, GmailProfileError
 from gmail_ingestion.application import IngestLabels
 from gmail_ingestion.auth import CredentialStoreError, GmailAuthError, build_provider
 from gmail_ingestion.config import default_credential_dir
 from gmail_ingestion.normalization import GmailLabelNormalizationError
+from gmail_ingestion.persistence import PrivateArtifactStore
 
 _DEFAULT_CREDENTIAL_DIR = default_credential_dir()
 _DEFAULT_ARTIFACT_ROOT = Path(".gmail-ingestion")
@@ -40,7 +40,7 @@ def labels_command(
     """Ingest Gmail labels into immutable RAW JSON and normalized Parquet."""
     try:
         provider = build_provider(Path("credentials.json"), credential_dir)
-        result = IngestLabels(provider, LocalArtifactStore(artifact_root)).run(
+        result = IngestLabels(provider, PrivateArtifactStore(artifact_root)).run(
             account_id,
             include_details=details,
         )

@@ -7,12 +7,15 @@ import os
 import re
 import uuid
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, cast, runtime_checkable
 from uuid import UUID
 
 from gmail_ingestion.domain import CheckpointState, GmailCheckpoint
+
+from .file_lock import exclusive_lock
 
 _ACCOUNT_ID_RE = re.compile(r"^acct_[0-9a-f]{24}$")
 
@@ -60,6 +63,19 @@ class GmailCheckpointStore(Protocol):
 
 
 CheckpointStore = GmailCheckpointStore
+
+
+@runtime_checkable
+class SnapshotRecoveryStore(Protocol):
+    """Optional capability: remember which recovery snapshot was interrupted."""
+
+    def load_recovery_snapshot(self, account_id: str) -> tuple[UUID, datetime] | None: ...
+
+    def save_recovery_snapshot(
+        self, account_id: str, run_id: UUID, *, started_at: datetime
+    ) -> None: ...
+
+    def clear_recovery_snapshot(self, account_id: str) -> None: ...
 
 
 class LocalCheckpointStore:
@@ -115,23 +131,24 @@ class LocalCheckpointStore:
             )
 
         committed_path = self._checkpoint_dir(checkpoint.account_id) / "committed.json"
-        current = self._load_optional(committed_path)
-        if require_no_committed and current is not None:
-            raise CheckpointConflictError(
-                f"Committed checkpoint already exists for {checkpoint.account_id}"
-            )
-        if expected_committed_history_id is not None:
-            if current is None or current.history_id != expected_committed_history_id:
-                actual = current.history_id if current is not None else None
+        with self._promotion_lock(checkpoint.account_id):
+            current = self._load_optional(committed_path)
+            if require_no_committed and current is not None:
                 raise CheckpointConflictError(
-                    "Committed checkpoint changed before promotion: "
-                    f"expected {expected_committed_history_id!r}, got {actual!r}"
+                    f"Committed checkpoint already exists for {checkpoint.account_id}"
                 )
+            if expected_committed_history_id is not None:
+                if current is None or current.history_id != expected_committed_history_id:
+                    actual = current.history_id if current is not None else None
+                    raise CheckpointConflictError(
+                        "Committed checkpoint changed before promotion: "
+                        f"expected {expected_committed_history_id!r}, got {actual!r}"
+                    )
 
-        committed = checkpoint.commit(committed_at=committed_at)
-        self._write_checkpoint(committed_path, committed)
-        candidate_path.unlink(missing_ok=True)
-        return committed
+            committed = checkpoint.commit(committed_at=committed_at)
+            self._write_checkpoint(committed_path, committed)
+            candidate_path.unlink(missing_ok=True)
+            return committed
 
     def discard_candidate(self, account_id: str, run_id: UUID) -> None:
         """Discard only the candidate for one run, preserving committed state."""
@@ -147,24 +164,53 @@ class LocalCheckpointStore:
     ) -> GmailCheckpoint:
         """Invalidate the current committed checkpoint with optional CAS protection."""
         committed_path = self._checkpoint_dir(account_id) / "committed.json"
-        committed = self._load_optional(committed_path)
-        if committed is None:
-            raise CheckpointNotFoundError(f"No committed checkpoint exists for {account_id}")
-        if expected_history_id is not None and committed.history_id != expected_history_id:
-            raise CheckpointConflictError(
-                "Committed checkpoint changed before invalidation: "
-                f"expected {expected_history_id!r}, got {committed.history_id!r}"
-            )
+        with self._promotion_lock(account_id):
+            committed = self._load_optional(committed_path)
+            if committed is None:
+                raise CheckpointNotFoundError(f"No committed checkpoint exists for {account_id}")
+            if expected_history_id is not None and committed.history_id != expected_history_id:
+                raise CheckpointConflictError(
+                    "Committed checkpoint changed before invalidation: "
+                    f"expected {expected_history_id!r}, got {committed.history_id!r}"
+                )
 
-        invalid = committed.invalidate(reason, invalidated_at=invalidated_at)
-        invalid_path = self._checkpoint_dir(account_id) / "invalid.json"
-        self._write_checkpoint(invalid_path, invalid)
-        committed_path.unlink(missing_ok=True)
-        return invalid
+            invalid = committed.invalidate(reason, invalidated_at=invalidated_at)
+            invalid_path = self._checkpoint_dir(account_id) / "invalid.json"
+            self._write_checkpoint(invalid_path, invalid)
+            committed_path.unlink(missing_ok=True)
+            return invalid
 
     def load_invalid(self, account_id: str) -> GmailCheckpoint | None:
         """Return the most recently invalidated committed checkpoint."""
         return self._load_optional(self._checkpoint_dir(account_id) / "invalid.json")
+
+    def load_recovery_snapshot(self, account_id: str) -> tuple[UUID, datetime] | None:
+        """Return the unfinished recovery snapshot and the time it was started."""
+        path = self._checkpoint_dir(account_id) / "recovery_snapshot.json"
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return UUID(payload["run_id"]), _required_datetime(payload, "started_at")
+        except FileNotFoundError:
+            return None
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise CheckpointStoreError(f"Unable to read recovery state {path}") from exc
+
+    def save_recovery_snapshot(
+        self, account_id: str, run_id: UUID, *, started_at: datetime
+    ) -> None:
+        """Remember the snapshot an interrupted recovery must resume."""
+        payload = {"run_id": str(run_id), "started_at": started_at.astimezone(UTC).isoformat()}
+        self._write_private_text(
+            self._checkpoint_dir(account_id) / "recovery_snapshot.json",
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        )
+
+    def clear_recovery_snapshot(self, account_id: str) -> None:
+        """Forget the recovery snapshot once its frontier has been committed."""
+        (self._checkpoint_dir(account_id) / "recovery_snapshot.json").unlink(missing_ok=True)
+
+    def _promotion_lock(self, account_id: str) -> AbstractContextManager[None]:
+        return exclusive_lock(self._checkpoint_dir(account_id) / ".promotion.lock")
 
     def _candidate_path(self, account_id: str, run_id: UUID) -> Path:
         candidate_dir = self._checkpoint_dir(account_id) / "candidates"

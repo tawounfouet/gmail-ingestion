@@ -25,15 +25,24 @@ class ProjectionPlanner:
         projected_checkpoint_history_id: str,
         current_pointer: CurrentPointer | None,
         created_at: datetime | None = None,
+        from_baseline: bool = False,
     ) -> ProjectionPlan:
-        """Create a deterministic plan anchored to the currently published projection."""
+        """Create a deterministic plan anchored to the currently published projection.
+
+        ``from_baseline`` plans a replacement of the published projection computed from the
+        baseline itself, so the input checkpoint need not be the published frontier.
+        """
         predecessor_projection_id: str | None = None
         if current_pointer is not None:
             if current_pointer.account_id != account_id:
                 raise ProjectionPlanningError(
                     "current projection pointer belongs to another Gmail account"
                 )
-            if current_pointer.projected_checkpoint_history_id != input_checkpoint_history_id:
+            if (
+                not from_baseline
+                and current_pointer.projected_checkpoint_history_id
+                != input_checkpoint_history_id
+            ):
                 raise ProjectionPlanningError(
                     "projection input checkpoint must equal the current projection frontier"
                 )

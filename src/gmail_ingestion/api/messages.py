@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
-from .client_error import GmailApiError, GmailMessageNotFoundError
+from .client_error import GmailApiError, GmailMessageNotFoundError, api_error, http_status
 
 
 class GmailMessagesApi:
@@ -42,7 +42,7 @@ class GmailMessagesApi:
         try:
             response = self._service.users().messages().list(**request).execute()
         except Exception as exc:  # noqa: BLE001 - sanitize Google SDK failures
-            raise GmailApiError("Unable to list Gmail messages") from exc
+            raise api_error("Unable to list Gmail messages", exc) from exc
 
         if not isinstance(response, dict):
             raise GmailApiError("Gmail messages.list response is not a JSON object")
@@ -66,27 +66,12 @@ class GmailMessagesApi:
                 .execute()
             )
         except Exception as exc:  # noqa: BLE001 - sanitize Google SDK failures
-            if _http_status(exc) == 404:
+            if http_status(exc) == 404:
                 raise GmailMessageNotFoundError(
                     f"Gmail message {message_id!r} no longer exists"
                 ) from exc
-            raise GmailApiError(f"Unable to retrieve Gmail message {message_id!r}") from exc
+            raise api_error(f"Unable to retrieve Gmail message {message_id!r}", exc) from exc
 
         if not isinstance(response, dict):
             raise GmailApiError("Gmail messages.get response is not a JSON object")
         return cast(Mapping[str, Any], response)
-
-
-def _http_status(exc: BaseException) -> int | None:
-    response = getattr(exc, "resp", None)
-    value: object = getattr(response, "status", None)
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return None
-    return None

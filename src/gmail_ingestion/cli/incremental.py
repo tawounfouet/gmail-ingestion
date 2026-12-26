@@ -2,10 +2,10 @@
 
 from pathlib import Path
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import typer
-from pyingestkit.artifacts.filesystem import LocalArtifactStore
+from pyingestkit.core.exceptions import StorageError
 
 from gmail_ingestion.api import GmailApiError
 from gmail_ingestion.application import (
@@ -16,10 +16,12 @@ from gmail_ingestion.application import (
 )
 from gmail_ingestion.auth import CredentialStoreError, GmailAuthError, build_provider
 from gmail_ingestion.config import default_credential_dir
+from gmail_ingestion.control import MessageDiscoveryError
 from gmail_ingestion.persistence import (
     CheckpointStoreError,
     LocalCheckpointStore,
     LocalHistoryReceiptStore,
+    PrivateArtifactStore,
 )
 
 _DEFAULT_CREDENTIAL_DIR = default_credential_dir()
@@ -55,6 +57,10 @@ def incremental_command(
         int,
         typer.Option("--max-results", min=1, max=500, help="History records per Gmail page."),
     ] = 500,
+    max_attempts: Annotated[
+        int,
+        typer.Option("--max-attempts", min=1, help="Maximum attempts per Gmail request."),
+    ] = 5,
     auto_full_resync: Annotated[
         bool,
         typer.Option(
@@ -64,17 +70,19 @@ def incremental_command(
     ] = True,
 ) -> None:
     """Apply Gmail History with replay safety and automatic snapshot recovery."""
+    actual_run_id: UUID | None = None
     try:
-        parsed_run_id = UUID(run_id) if run_id is not None else None
+        actual_run_id = UUID(run_id) if run_id is not None else uuid4()
         provider = build_provider(Path("credentials.json"), credential_dir)
         result = ReliableIncrementalSync(
             provider,
-            LocalArtifactStore(artifact_root),
+            PrivateArtifactStore(artifact_root),
             LocalCheckpointStore(checkpoint_root),
             receipt_store=LocalHistoryReceiptStore(checkpoint_root),
+            max_attempts=max_attempts,
         ).run(
             account_id,
-            run_id=parsed_run_id,
+            run_id=actual_run_id,
             max_results=max_results,
             auto_full_resync=auto_full_resync,
         )
@@ -86,10 +94,14 @@ def incremental_command(
         MissingCommittedCheckpointError,
         FullResyncRequiredError,
         FullSnapshotRecoveryError,
+        MessageDiscoveryError,
+        StorageError,
         OSError,
         ValueError,
     ) as exc:
         typer.echo(f"Incremental sync failed: {exc}", err=True)
+        if actual_run_id is not None:
+            typer.echo(f"Resume with: --run-id {actual_run_id}", err=True)
         raise typer.Exit(code=1) from exc
 
     incremental = result.incremental
@@ -104,6 +116,7 @@ def incremental_command(
     typer.echo(f"replayed_events: {incremental.replayed_events}")
     typer.echo(f"messages_hydrated: {incremental.messages_hydrated}")
     typer.echo(f"messages_reused: {incremental.messages_reused}")
+    typer.echo(f"messages_unavailable: {incremental.messages_unavailable}")
     typer.echo(f"message_tombstones: {incremental.message_tombstones}")
     typer.echo(f"label_mutations: {incremental.label_mutations}")
     typer.echo(f"recovered_commit: {str(incremental.recovered).lower()}")

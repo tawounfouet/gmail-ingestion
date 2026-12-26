@@ -19,8 +19,19 @@ def recompute_threads(
     messages: Sequence[Mapping[str, Any]],
     recipients: Sequence[Mapping[str, Any]],
     events: Sequence[GmailHistoryEvent],
+    *,
+    previous_threads: Sequence[Mapping[str, Any]] = (),
+    projected_at: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Recompute current thread rows deterministically from current message state."""
+    """Recompute current thread rows deterministically from current message state.
+
+    When ``events`` only cover what happened since an earlier projection, its thread rows
+    must be given as ``previous_threads``: they carry the History frontier reached through
+    events, such as label changes, that leave no trace in the message rows.
+
+    ``projected_at`` is the timestamp of the whole projection, needed when only part of its
+    messages is given.
+    """
     grouped: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for message in messages:
         if message.get("account_id") != account_id:
@@ -45,6 +56,13 @@ def recompute_threads(
             participants[recipient_thread_id].add(email.lower())
 
     event_history: dict[str, list[str]] = defaultdict(list)
+    for row in previous_threads:
+        if row.get("account_id") != account_id:
+            raise ThreadProjectionError("previous thread belongs to another account")
+        if row.get("history_id") is not None:
+            event_history[_required_string(row.get("thread_id"), "thread_id")].append(
+                str(row["history_id"])
+            )
     event_times: list[datetime] = []
     for event in events:
         if event.account_id != account_id:
@@ -53,7 +71,7 @@ def recompute_threads(
         if event.thread_id:
             event_history[event.thread_id].append(event.history_id)
 
-    projection_time = _projection_time(messages, event_times)
+    projected_at = projected_at or projection_time(messages, event_times)
     rows: list[dict[str, Any]] = []
     for thread_id, thread_messages in grouped.items():
         ordered = sorted(
@@ -87,17 +105,18 @@ def recompute_threads(
                     bool(row.get("has_attachments")) for row in thread_messages
                 ),
                 "is_deleted": False,
-                "ingested_at": projection_time,
-                "updated_at": projection_time,
+                "ingested_at": projected_at,
+                "updated_at": projected_at,
             }
         )
     return sorted(rows, key=lambda row: (str(row["account_id"]), str(row["thread_id"])))
 
 
-def _projection_time(
+def projection_time(
     messages: Sequence[Mapping[str, Any]],
     event_times: Sequence[datetime],
 ) -> datetime:
+    """Return the latest instant the given rows and events attest."""
     candidates = list(event_times)
     for message in messages:
         for field in ("updated_at", "ingested_at"):

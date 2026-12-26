@@ -8,6 +8,9 @@ Reliable, versioned Gmail ingestion built on [PyIngestKit](https://github.com/ta
 mutation handling, durable replay receipts, crash-safe recovery and automatic Full Snapshot bootstrap
 while preserving normalized schema v1 and the read-only Gmail authorization contract.
 
+> **In progress on `main`:** `0.5.0rc9`, which adds the Current State projection. It is not
+> qualified on a real mailbox yet. See [Current State](#current-state--050rc9).
+
 ```text
 Gmail API
    ↓
@@ -162,6 +165,41 @@ gmail-ingest range \
   --after 2026-10-01 \
   --before 2026-10-24
 ```
+
+Dates are midnight UTC. Add `--timezone Europe/Paris` for local days (since `0.5.0rc9`).
+
+## Current State — 0.5.0rc9
+
+Current State is the mailbox as it is now, as Parquet tables: a snapshot plus every change since.
+
+```bash
+# 1. Snapshot the mailbox, and start following it. Without a committed checkpoint, this command
+#    takes the full snapshot itself.
+gmail-ingest incremental
+
+# 2. Normalize that snapshot, locally.
+gmail-ingest bootstrap-baseline \
+  --account-id <account_id> \
+  --snapshot-run-id <snapshot_run_id> \
+  --email-address <mailbox address>
+
+# 3. Apply the incremental runs, oldest first, and publish the result.
+gmail-ingest project \
+  --account-id <account_id> \
+  --baseline-run-id <snapshot_run_id> \
+  --delta-run-id <first incremental run> \
+  --delta-run-id <next incremental run>
+```
+
+Then repeat `incremental`, and `project` with the new run added at the end of the list. Every
+projection is compared with a full rebuild from the snapshot before it is published;
+`--candidate-only` stops before publication.
+
+Spam and Trash follow the snapshot: left out by default, kept with `--include-spam-trash`.
+
+If a command fails, run it again with the `--run-id` it prints, or simply start a new run. See the
+[recovery runbook](docs/runbooks/INCREMENTAL_RECOVERY.md), also for what to do after an expired
+Gmail History cursor.
 
 ## Checkpoint foundation — 0.4.0a1
 
@@ -459,6 +497,7 @@ python -m twine check dist/*
 
 ## Release documentation
 
+- `CHANGELOG.md`
 - `docs/releases/v0.4.0.md`
 - `docs/releases/v0.4.0-evidence.md`
 - `docs/releases/COMPATIBILITY-v0.4.0.md`

@@ -3,10 +3,9 @@
 from datetime import date
 from pathlib import Path
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import typer
-from pyingestkit.artifacts.filesystem import LocalArtifactStore
 from pyingestkit.core.exceptions import StorageError
 
 from gmail_ingestion.api import GmailApiError, GmailProfileError
@@ -14,6 +13,8 @@ from gmail_ingestion.application import FullMessageSnapshot
 from gmail_ingestion.auth import CredentialStoreError, GmailAuthError, build_provider
 from gmail_ingestion.config import default_credential_dir
 from gmail_ingestion.control import MessageDiscoveryError
+from gmail_ingestion.domain.filter import DEFAULT_TIMEZONE
+from gmail_ingestion.persistence import PrivateArtifactStore
 
 _DEFAULT_CREDENTIAL_DIR = default_credential_dir()
 _DEFAULT_ARTIFACT_ROOT = Path(".gmail-ingestion")
@@ -59,16 +60,23 @@ def snapshot_command(
     ] = None,
     after: Annotated[
         str | None,
-        typer.Option("--after", help="Gmail lower date bound as YYYY-MM-DD."),
+        typer.Option("--after", help="Lower date bound as YYYY-MM-DD, from midnight."),
     ] = None,
     before: Annotated[
         str | None,
-        typer.Option("--before", help="Gmail upper date bound as YYYY-MM-DD."),
+        typer.Option("--before", help="Upper date bound as YYYY-MM-DD, that day excluded."),
     ] = None,
     last_days: Annotated[
         int | None,
         typer.Option("--last-days", min=1, help="Freeze a relative lower bound at run start."),
     ] = None,
+    timezone: Annotated[
+        str,
+        typer.Option(
+            "--timezone",
+            help="IANA timezone of the date bounds, e.g. Europe/Paris.",
+        ),
+    ] = DEFAULT_TIMEZONE,
     max_results: Annotated[
         int,
         typer.Option("--max-results", min=1, max=500, help="Messages per discovery page."),
@@ -98,23 +106,25 @@ def snapshot_command(
     ] = None,
 ) -> None:
     """Create/resume a full or explicitly filtered Gmail snapshot."""
+    actual_run_id: UUID | None = None
     try:
-        parsed_run_id = UUID(run_id) if run_id is not None else None
+        actual_run_id = UUID(run_id) if run_id is not None else uuid4()
         parsed_after = _parse_iso_date(after, option="--after")
         parsed_before = _parse_iso_date(before, option="--before")
         provider = build_provider(Path("credentials.json"), credential_dir)
         result = FullMessageSnapshot(
             provider,
-            LocalArtifactStore(artifact_root),
+            PrivateArtifactStore(artifact_root),
         ).run(
             account_id,
-            run_id=parsed_run_id,
+            run_id=actual_run_id,
             include_spam_trash=include_spam_trash,
             query=query,
             label_ids=tuple(label_ids or ()),
             after=parsed_after,
             before=parsed_before,
             last_days=last_days,
+            timezone=timezone,
             max_results=max_results,
             max_workers=max_workers,
             max_attempts=max_attempts,
@@ -132,6 +142,8 @@ def snapshot_command(
         ValueError,
     ) as exc:
         typer.echo(f"Snapshot failed: {exc}", err=True)
+        if actual_run_id is not None:
+            typer.echo(f"Resume with: --run-id {actual_run_id}", err=True)
         raise typer.Exit(code=1) from exc
 
     typer.echo(f"run_id: {result.run_id}")
@@ -141,6 +153,7 @@ def snapshot_command(
     typer.echo(f"messages_discovered: {result.discovered_count}")
     typer.echo(f"messages_fetched: {result.fetched_count}")
     typer.echo(f"messages_failed: {result.failed_count}")
+    typer.echo(f"messages_unavailable: {result.unavailable_count}")
     typer.echo(f"mime_messages_processed: {result.mime_messages_processed}")
     typer.echo(f"mime_messages_failed: {result.mime_messages_failed}")
     typer.echo(f"mime_parts: {result.mime_parts}")

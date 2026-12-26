@@ -63,6 +63,7 @@ class RangeMessageSnapshot:
             after=date_range.after,
             before=date_range.before,
             last_days=date_range.last_days,
+            timezone=date_range.timezone,
             max_results=max_results,
             max_workers=max_workers,
             max_attempts=max_attempts,

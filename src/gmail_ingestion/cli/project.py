@@ -7,11 +7,15 @@ from typing import Annotated
 from uuid import UUID
 
 import typer
-from pyingestkit.artifacts.filesystem import LocalArtifactStore
 
-from gmail_ingestion.application import ProjectCurrentState
+from gmail_ingestion.application import (
+    MessageProjectionMaterializationError,
+    ProjectCurrentState,
+)
 from gmail_ingestion.persistence import (
+    LocalHistoryReceiptStore,
     LocalProjectionStore,
+    PrivateArtifactStore,
     ProjectionBatchReadError,
     ProjectionDatasetError,
     ProjectionStoreError,
@@ -23,6 +27,7 @@ from gmail_ingestion.projection import (
 
 _DEFAULT_ARTIFACT_ROOT = Path(".gmail-ingestion")
 _DEFAULT_PROJECTION_ROOT = Path(".gmail-ingestion-control")
+_DEFAULT_CHECKPOINT_ROOT = Path(".gmail-ingestion-control")
 
 
 def project_command(
@@ -65,11 +70,25 @@ def project_command(
             help="Persistent projection control/data root.",
         ),
     ] = _DEFAULT_PROJECTION_ROOT,
+    checkpoint_root: Annotated[
+        Path,
+        typer.Option(
+            "--checkpoint-root",
+            help="History receipts written by the incremental command.",
+        ),
+    ] = _DEFAULT_CHECKPOINT_ROOT,
     candidate_only: Annotated[
         bool,
         typer.Option(
             "--candidate-only/--promote",
             help="Build and qualify without moving the authoritative current pointer.",
+        ),
+    ] = False,
+    replace_baseline: Annotated[
+        bool,
+        typer.Option(
+            "--replace-baseline",
+            help="Replace a Current State built from another baseline, after a new snapshot.",
         ),
     ] = False,
 ) -> None:
@@ -78,8 +97,9 @@ def project_command(
         parsed_baseline_run_id = UUID(baseline_run_id)
         parsed_delta_run_ids = tuple(UUID(value) for value in (delta_run_ids or ()))
         result = ProjectCurrentState(
-            LocalArtifactStore(artifact_root),
+            PrivateArtifactStore(artifact_root),
             LocalProjectionStore(projection_root),
+            receipt_store=LocalHistoryReceiptStore(checkpoint_root),
         ).run(
             account_id=account_id,
             baseline_run_id=parsed_baseline_run_id,
@@ -88,8 +108,10 @@ def project_command(
             ),
             delta_run_ids=parsed_delta_run_ids,
             candidate_only=candidate_only,
+            replace_baseline=replace_baseline,
         )
     except (
+        MessageProjectionMaterializationError,
         ProjectionBatchReadError,
         ProjectionConvergenceError,
         ProjectionDatasetError,
@@ -109,5 +131,6 @@ def project_command(
     typer.echo(f"rebuild_digest: {result.rebuild_digest}")
     typer.echo(f"incremental_batches: {result.incremental_batch_count}")
     typer.echo(f"rebuild_batches: {result.rebuild_batch_count}")
+    typer.echo(f"unavailable_messages: {result.unavailable_messages}")
     typer.echo(f"promoted: {str(result.promoted).lower()}")
     typer.echo(f"already_current: {str(result.already_current).lower()}")

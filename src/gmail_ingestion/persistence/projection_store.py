@@ -23,6 +23,8 @@ from gmail_ingestion.projection.models import (
     ProjectionStatus,
 )
 
+from .file_lock import exclusive_lock
+
 _ACCOUNT_ID_RE = re.compile(r"^acct_[0-9a-f]{24}$")
 
 
@@ -143,6 +145,16 @@ class LocalProjectionStore:
         promoted_at: datetime | None = None,
     ) -> CurrentPointer:
         """Publish a READY candidate by writing its version before atomically switching current."""
+        with exclusive_lock(self._projection_dir(account_id) / ".promotion.lock"):
+            return self._promote_locked(account_id, projection_id, promoted_at=promoted_at)
+
+    def _promote_locked(
+        self,
+        account_id: str,
+        projection_id: str,
+        *,
+        promoted_at: datetime | None,
+    ) -> CurrentPointer:
         current = self.load_current(account_id)
         if current is not None and current.projection_id == projection_id:
             version = self.load_version(account_id, projection_id)

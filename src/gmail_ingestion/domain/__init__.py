@@ -12,7 +12,7 @@ from .history import (
     map_history_events,
     map_message_added_events,
 )
-from .label import GmailLabel
+from .label import SPAM_TRASH_LABEL_IDS, GmailLabel
 from .message import MessageDiscoveryRecord, MessageFetchStatus
 
 __all__ = [
@@ -33,6 +33,7 @@ __all__ = [
     "MessageDiscoveryRecord",
     "MessageFetchStatus",
     "ResolvedDateRange",
+    "SPAM_TRASH_LABEL_IDS",
     "map_history_events",
     "map_message_added_events",
 ]

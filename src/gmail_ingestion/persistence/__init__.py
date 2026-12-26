@@ -8,6 +8,7 @@ from .checkpoint_store import (
     CheckpointStoreError,
     GmailCheckpointStore,
     LocalCheckpointStore,
+    SnapshotRecoveryStore,
 )
 from .history_receipt_store import (
     HISTORY_RECEIPT_SCHEMA_VERSION,
@@ -18,8 +19,9 @@ from .history_receipt_store import (
 from .history_writer import HistoryEventWriter, IncrementalManifestWriter, RawHistoryWriter
 from .incremental_mutation_writer import IncrementalMutationWriter
 from .labels_writer import LabelsParquetWriter, LabelsWriteResult
-from .message_analysis import MessageAnalysisWriter
+from .message_analysis import MessageAnalysisWriter, downloaded_attachment_records
 from .parquet import NormalizedParquetWriter, NormalizedParquetWriteResult
+from .private_artifact_store import PrivateArtifactStore, quarantine_unreadable
 from .projection_baseline_writer import (
     ProjectionBaselineParquetWriter,
     ProjectionBaselineWriteError,
@@ -66,6 +68,7 @@ __all__ = [
     "LocalProjectionBatchReader",
     "LocalProjectionDatasetStore",
     "NormalizedBaselineReader",
+    "PrivateArtifactStore",
     "ProjectionBaseline",
     "ProjectionBatchReadError",
     "ProjectionDatasetError",
@@ -80,4 +83,7 @@ __all__ = [
     "RawHistoryWriter",
     "RawLabelsWriter",
     "RawMessageWriter",
+    "SnapshotRecoveryStore",
+    "downloaded_attachment_records",
+    "quarantine_unreadable",
 ]

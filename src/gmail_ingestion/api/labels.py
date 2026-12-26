@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, cast
 
-from .client_error import GmailApiError
+from .client_error import GmailApiError, api_error
 
 
 class GmailLabelsApi:
@@ -19,7 +19,7 @@ class GmailLabelsApi:
         try:
             response = self._service.users().labels().list(userId="me").execute()
         except Exception as exc:  # noqa: BLE001 - sanitize Google SDK failures
-            raise GmailApiError("Unable to list Gmail labels") from exc
+            raise api_error("Unable to list Gmail labels", exc) from exc
         if not isinstance(response, dict):
             raise GmailApiError("Gmail labels.list response is not a JSON object")
         labels = response.get("labels", [])
@@ -36,7 +36,7 @@ class GmailLabelsApi:
                 self._service.users().labels().get(userId="me", id=label_id).execute()
             )
         except Exception as exc:  # noqa: BLE001 - sanitize Google SDK failures
-            raise GmailApiError(f"Unable to retrieve Gmail label {label_id!r}") from exc
+            raise api_error(f"Unable to retrieve Gmail label {label_id!r}", exc) from exc
         if not isinstance(response, dict):
             raise GmailApiError("Gmail labels.get response is not a JSON object")
         return cast(Mapping[str, Any], response)

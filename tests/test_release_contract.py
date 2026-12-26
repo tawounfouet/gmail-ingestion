@@ -9,7 +9,7 @@ from gmail_ingestion.schemas import NORMALIZED_SCHEMA_VERSION
 
 
 def test_projection_alpha_preserves_frozen_ingestion_contracts() -> None:
-    assert gmail_ingestion.__version__ == "0.5.0rc8"
+    assert gmail_ingestion.__version__ == "0.5.0rc9"
     assert NORMALIZED_SCHEMA_VERSION == "1"
     assert CHECKPOINT_SCHEMA_VERSION == "1"
     assert HISTORY_RECEIPT_SCHEMA_VERSION == "1"
@@ -19,6 +19,6 @@ def test_projection_alpha_preserves_frozen_ingestion_contracts() -> None:
 
     requirements = requires("gmail-ingestion") or []
     assert any(
-        "pyingestkit @ git+https://github.com/tawounfouet/pyingestkit.git@v2.1.0" in item
+        "pyingestkit==2.1.0" in item
         for item in requirements
     )

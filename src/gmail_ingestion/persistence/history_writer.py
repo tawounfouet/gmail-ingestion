@@ -12,6 +12,8 @@ from pyingestkit.core.exceptions import StorageError
 
 from gmail_ingestion.domain import GmailHistoryEvent
 
+from .private_artifact_store import quarantine_unreadable
+
 _HISTORY_JOB_ID = "gmail.history"
 
 
@@ -34,6 +36,9 @@ class RawHistoryWriter:
         try:
             payload = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            # A truncated page was never mapped to events, so asking Gmail again is safe.
+            if quarantine_unreadable(self.store, self.job_id, run_id, relative_path):
+                return None
             raise ValueError(f"Persisted Gmail History page {page_index} is invalid JSON") from exc
         if not isinstance(payload, dict):
             raise ValueError(f"Persisted Gmail History page {page_index} must be an object")

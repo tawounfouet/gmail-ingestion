@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 from .attachments import GmailAttachmentsApi
-from .client_error import GmailApiError
+from .client_error import GmailApiError, api_error
 from .history import GmailHistoryApi
 from .labels import GmailLabelsApi
 from .messages import GmailMessagesApi
@@ -40,7 +40,7 @@ class GmailApiClient:
         try:
             response = self._service.users().getProfile(userId="me").execute()
         except Exception as exc:  # noqa: BLE001 - map Google SDK failures to a safe error
-            raise GmailApiError("Unable to retrieve the authenticated Gmail profile") from exc
+            raise api_error("Unable to retrieve the authenticated Gmail profile", exc) from exc
         if not isinstance(response, dict):
             raise GmailApiError("Gmail profile response is not a JSON object")
         return cast(Mapping[str, Any], response)

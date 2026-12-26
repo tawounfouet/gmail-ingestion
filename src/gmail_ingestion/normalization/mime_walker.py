@@ -12,7 +12,8 @@ from typing import Any
 from gmail_ingestion.domain import AttachmentCandidate
 
 from .address_parser import ParsedAddress, parse_addresses
-from .header_parser import ParsedHeaders, parse_headers_tolerant
+from .header_parser import ParsedHeaders, decode_header_value, parse_headers_tolerant
+from .text_bodies import is_text_body
 
 
 class MimeParseError(ValueError):
@@ -73,7 +74,7 @@ def analyze_message(message: Mapping[str, Any]) -> MimeAnalysis:
     root_headers, root_header_warnings = parse_headers_tolerant(payload.get("headers"))
     warnings.extend(f"root: {warning}" for warning in root_header_warnings)
     addresses = {
-        role: parse_addresses(root_headers.values(header_name))
+        role: _addresses(root_headers, header_name)
         for role, header_name in (
             ("from", "from"),
             ("to", "to"),
@@ -108,6 +109,18 @@ def analyze_message(message: Mapping[str, Any]) -> MimeAnalysis:
         text_body=_join_bodies(text_bodies),
         html_body=_join_bodies(html_bodies),
         warnings=tuple(warnings),
+    )
+
+
+def _addresses(headers: ParsedHeaders, name: str) -> tuple[ParsedAddress, ...]:
+    """Split addresses on the source value, then decode names.
+
+    Decoding first would turn an encoded comma or quote into address syntax.
+    """
+    values = [entry.value for entry in headers.entries if entry.name.lower() == name]
+    return tuple(
+        ParsedAddress(decode_header_value(item.display_name).strip(), item.address)
+        for item in parse_addresses(values)
     )
 
 
@@ -165,7 +178,8 @@ def _walk_part(
     is_container = bool(raw_children) or mime_type.startswith("multipart/")
     is_text = mime_type == "text/plain"
     is_html = mime_type == "text/html"
-    is_attachment = bool(
+    is_body = inline_data is not None and is_text_body(mime_type, filename, disposition)
+    is_attachment = not is_body and bool(
         attachment_id
         or filename
         or disposition == "attachment"
@@ -206,6 +220,9 @@ def _walk_part(
                 inline_data=inline_data,
             )
         )
+
+    if inline_data is None and attachment_id and is_text_body(mime_type, filename, disposition):
+        warnings.append(f"{path}: text body is only available through its attachmentId")
 
     if inline_data is not None and not is_attachment:
         if is_text:

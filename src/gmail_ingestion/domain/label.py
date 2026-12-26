@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
+SPAM_TRASH_LABEL_IDS = frozenset({"SPAM", "TRASH"})
+
 
 @dataclass(frozen=True, slots=True)
 class GmailLabel:
