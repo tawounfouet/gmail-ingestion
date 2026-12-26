@@ -29,9 +29,7 @@ from gmail_ingestion.persistence import (
     RawMessageWriter,
 )
 
-
-class AttachmentsApiProtocol(Protocol):
-    def get_attachment(self, message_id: str, attachment_id: str) -> Mapping[str, Any]: ...
+from .hydration import AttachmentsApiProtocol, call_gmail
 
 
 class AttachmentClientProtocol(Protocol):
@@ -110,7 +108,7 @@ class MessagePostProcessor:
                 continue
 
             try:
-                message = self.raw_messages.read(run_id, message_id)
+                message = self.raw_messages.read_complete(run_id, message_id)
                 analysis = analyze_message(message)
             except (MimeParseError, StorageError, ValueError) as exc:
                 mime_messages_failed += 1
@@ -300,10 +298,7 @@ class MessagePostProcessor:
             )
 
         try:
-            payload = self.retry.execute(
-                operation,
-                should_retry=lambda exc: isinstance(exc, GmailApiError),
-            )
+            payload = call_gmail(self.retry, operation)
         except GmailApiError as exc:
             raise AttachmentFetchFailure(
                 "GMAIL_ATTACHMENT_API_ERROR",

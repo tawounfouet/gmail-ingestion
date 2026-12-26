@@ -7,12 +7,12 @@ from typing import Annotated
 from uuid import UUID
 
 import typer
-from pyingestkit.artifacts.filesystem import LocalArtifactStore
 
 from gmail_ingestion.application.bootstrap_projection_baseline import (
     LegacyBaselineBootstrapError,
     LegacyRawBaselineBootstrapper,
 )
+from gmail_ingestion.persistence import PrivateArtifactStore
 from gmail_ingestion.persistence.projection_baseline_writer import ProjectionBaselineWriteError
 
 
@@ -65,7 +65,7 @@ def bootstrap_baseline_command(
                 last_reported = processed
 
         result = LegacyRawBaselineBootstrapper(
-            LocalArtifactStore(artifact_root)
+            PrivateArtifactStore(artifact_root)
         ).run(
             account_id=account_id,
             snapshot_run_id=parsed_run_id,

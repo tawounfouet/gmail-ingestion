@@ -5,11 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
-from .client_error import GmailApiError
+from .client_error import GmailApiError, api_error, http_status
 
 
 class GmailHistoryExpiredError(GmailApiError):
     """Raised when Gmail rejects an invalid or expired startHistoryId."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, status_code=404)
 
 
 _ALLOWED_HISTORY_TYPES = {
@@ -62,11 +65,11 @@ class GmailHistoryApi:
         try:
             response = self._service.users().history().list(**request).execute()
         except Exception as exc:  # noqa: BLE001 - sanitize Google SDK failures
-            if _http_status(exc) == 404:
+            if http_status(exc) == 404:
                 raise GmailHistoryExpiredError(
                     "Gmail history checkpoint is invalid or expired; a full sync is required"
                 ) from exc
-            raise GmailApiError("Unable to list Gmail history") from exc
+            raise api_error("Unable to list Gmail history", exc) from exc
 
         if not isinstance(response, dict):
             raise GmailApiError("Gmail history.list response is not a JSON object")
@@ -77,12 +80,3 @@ class GmailHistoryApi:
         if history_id is not None and not isinstance(history_id, str):
             raise GmailApiError("Gmail history.list response contains an invalid historyId")
         return cast(Mapping[str, Any], response)
-
-
-def _http_status(exc: BaseException) -> int | None:
-    response = getattr(exc, "resp", None)
-    status = getattr(response, "status", None)
-    if isinstance(status, int):
-        return status
-    status_code = getattr(exc, "status_code", None)
-    return status_code if isinstance(status_code, int) else None

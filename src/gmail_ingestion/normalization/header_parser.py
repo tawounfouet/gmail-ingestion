@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from email.errors import MessageError
 from email.header import decode_header, make_header
 from typing import Any
 
@@ -69,7 +70,7 @@ def decode_header_value(value: str) -> str:
     """Decode RFC 2047 encoded words while preserving undecodable input safely."""
     try:
         return str(make_header(decode_header(value)))
-    except (LookupError, UnicodeError):
+    except (LookupError, ValueError, MessageError):
         return value
 
 

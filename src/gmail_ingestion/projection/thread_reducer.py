@@ -19,8 +19,15 @@ def recompute_threads(
     messages: Sequence[Mapping[str, Any]],
     recipients: Sequence[Mapping[str, Any]],
     events: Sequence[GmailHistoryEvent],
+    *,
+    previous_threads: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
-    """Recompute current thread rows deterministically from current message state."""
+    """Recompute current thread rows deterministically from current message state.
+
+    When ``events`` only cover what happened since an earlier projection, its thread rows
+    must be given as ``previous_threads``: they carry the History frontier reached through
+    events, such as label changes, that leave no trace in the message rows.
+    """
     grouped: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for message in messages:
         if message.get("account_id") != account_id:
@@ -45,6 +52,13 @@ def recompute_threads(
             participants[recipient_thread_id].add(email.lower())
 
     event_history: dict[str, list[str]] = defaultdict(list)
+    for row in previous_threads:
+        if row.get("account_id") != account_id:
+            raise ThreadProjectionError("previous thread belongs to another account")
+        if row.get("history_id") is not None:
+            event_history[_required_string(row.get("thread_id"), "thread_id")].append(
+                str(row["history_id"])
+            )
     event_times: list[datetime] = []
     for event in events:
         if event.account_id != account_id:

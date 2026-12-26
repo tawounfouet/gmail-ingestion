@@ -96,8 +96,18 @@ class ProjectionReliabilityService:
         rebuild_batches: tuple[ProjectionDeltaBatch, ...],
     ) -> ProjectionReliabilityResult:
         """Materialize the new frontier and immediately prove it against a full rebuild."""
+        store = self.materializer.projection_store
+        reused = store.load_candidate(plan.account_id, plan.projection_id) is not None
         incremental = self.materialize_incremental(plan, incremental_batches)
-        convergence = self.qualify_rebuild(plan, incremental, rebuild_batches)
+        try:
+            convergence = self.qualify_rebuild(plan, incremental, rebuild_batches)
+        except ProjectionConvergenceError:
+            if not reused:
+                raise
+            # The candidate left by an earlier attempt is what diverges: compute it afresh.
+            store.discard_candidate(plan.account_id, plan.projection_id)
+            incremental = self.materialize_incremental(plan, incremental_batches)
+            convergence = self.qualify_rebuild(plan, incremental, rebuild_batches)
         convergence = ProjectionConvergenceResult(
             projection_id=convergence.projection_id,
             target_history_id=convergence.target_history_id,

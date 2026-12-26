@@ -54,6 +54,7 @@ class GmailRunManifest:
     messages_discovered: int
     messages_fetched: int
     messages_failed: int
+    messages_unavailable: int = 0
     message_limit: int | None = None
     query: str | None = None
     label_ids: tuple[str, ...] = ()
@@ -123,6 +124,7 @@ class GmailRunManifest:
             "messages_discovered": self.messages_discovered,
             "messages_fetched": self.messages_fetched,
             "messages_failed": self.messages_failed,
+            "messages_unavailable": self.messages_unavailable,
             "mime_parts": self.mime_parts,
             "mime_messages_processed": self.mime_messages_processed,
             "mime_messages_failed": self.mime_messages_failed,

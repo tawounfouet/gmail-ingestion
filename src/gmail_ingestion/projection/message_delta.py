@@ -17,6 +17,11 @@ MESSAGE_PROJECTION_TABLES = (
     "attachments",
 )
 
+# Bump whenever normalization or reduction rules change the rows of an unchanged input: a
+# projection computed with other rules is then recomputed from its baseline instead of being
+# extended, which could never converge with a full rebuild.
+PROJECTION_REDUCER_VERSION = "2"
+
 CURRENT_PROJECTION_TABLES = (*MESSAGE_PROJECTION_TABLES, "threads")
 
 

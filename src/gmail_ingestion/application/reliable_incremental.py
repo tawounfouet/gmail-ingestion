@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
@@ -12,9 +13,14 @@ from pyingestkit.artifacts.base import ArtifactStore
 from gmail_ingestion.api import GmailApiClient
 from gmail_ingestion.auth.provider import GmailOAuthProvider
 from gmail_ingestion.domain import GmailCheckpoint
-from gmail_ingestion.persistence import GmailCheckpointStore, GmailHistoryReceiptStore
+from gmail_ingestion.persistence import (
+    GmailCheckpointStore,
+    GmailHistoryReceiptStore,
+    SnapshotRecoveryStore,
+)
 
 from .full_sync import FullMessageSnapshot
+from .hydration import DEFAULT_MAX_ATTEMPTS, SleepFn
 from .incremental_sync import (
     FullResyncRequiredError,
     IncrementalHistoryResult,
@@ -33,6 +39,9 @@ class SnapshotResultProtocol(Protocol):
     history_start: str | None
     manifest_status: str
 
+
+# Gmail keeps History for about a week: an older snapshot frontier would be rejected.
+_RECOVERY_SNAPSHOT_MAX_AGE = timedelta(days=6)
 
 SnapshotFactory = Callable[..., Any]
 ClientFactory = Callable[..., GmailApiClient]
@@ -60,7 +69,11 @@ class ReliableIncrementalSync:
         receipt_store: GmailHistoryReceiptStore | None = None,
         client_factory: ClientFactory = GmailApiClient,
         snapshot_factory: SnapshotFactory = FullMessageSnapshot,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        retry_sleep: SleepFn | None = None,
     ) -> None:
+        self.max_attempts = max_attempts
+        self.retry_sleep = retry_sleep
         self.provider = provider
         self.artifact_store = artifact_store
         self.checkpoint_store = checkpoint_store
@@ -94,7 +107,8 @@ class ReliableIncrementalSync:
             if not auto_full_resync:
                 raise
 
-        actual_snapshot_run_id = snapshot_run_id or uuid4()
+        resolved, _ = self.provider.load(account_id)
+        actual_snapshot_run_id = snapshot_run_id or self._recovery_snapshot(resolved)
         snapshot_runner = self.snapshot_factory(
             self.provider,
             self.artifact_store,
@@ -114,7 +128,8 @@ class ReliableIncrementalSync:
         if snapshot.manifest_status != "COMPLETED":
             raise FullSnapshotRecoveryError(
                 "Full snapshot recovery did not complete cleanly; "
-                f"status={snapshot.manifest_status!r}"
+                f"status={snapshot.manifest_status!r}, run_id={snapshot.run_id}. "
+                "Run the same command again to fetch only what is missing"
             )
         if snapshot.history_start is None:
             raise FullSnapshotRecoveryError(
@@ -132,6 +147,8 @@ class ReliableIncrementalSync:
             bootstrap,
             require_no_committed=True,
         )
+        if isinstance(self.checkpoint_store, SnapshotRecoveryStore):
+            self.checkpoint_store.clear_recovery_snapshot(snapshot.account_id)
 
         incremental = self._core().run(
             snapshot.account_id,
@@ -145,6 +162,19 @@ class ReliableIncrementalSync:
             bootstrap_history_id=snapshot.history_start,
         )
 
+    def _recovery_snapshot(self, account_id: str) -> UUID:
+        """Resume the interrupted recovery snapshot, or register a new one."""
+        store = self.checkpoint_store
+        if not isinstance(store, SnapshotRecoveryStore):
+            return uuid4()
+        now = datetime.now(UTC)
+        pending = store.load_recovery_snapshot(account_id)
+        if pending is not None and now - pending[1] < _RECOVERY_SNAPSHOT_MAX_AGE:
+            return pending[0]
+        run_id = uuid4()
+        store.save_recovery_snapshot(account_id, run_id, started_at=now)
+        return run_id
+
     def _core(self) -> IncrementalHistorySync:
         return IncrementalHistorySync(
             self.provider,
@@ -152,4 +182,6 @@ class ReliableIncrementalSync:
             self.checkpoint_store,
             receipt_store=self.receipt_store,
             client_factory=self.client_factory,
+            max_attempts=self.max_attempts,
+            retry_sleep=self.retry_sleep,
         )

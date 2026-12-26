@@ -11,8 +11,12 @@ from pyingestkit.artifacts.base import ArtifactStore
 
 from gmail_ingestion._version import __version__
 from gmail_ingestion.control import MessageDiscoveryQueue
-from gmail_ingestion.domain import GmailAccount, MessageFetchStatus
+from gmail_ingestion.domain import AttachmentRecord, GmailAccount, MessageFetchStatus
 from gmail_ingestion.normalization import normalize_snapshot
+from gmail_ingestion.persistence.message_analysis import (
+    MessageAnalysisWriter,
+    downloaded_attachment_records,
+)
 from gmail_ingestion.persistence.projection_baseline_writer import (
     ProjectionBaselineWriteError,
     ProjectionBaselineWriteResult,
@@ -53,6 +57,7 @@ class LegacyRawBaselineBootstrapper:
         self.artifact_store = artifact_store
         self.writer = writer or ResumableProjectionBaselineWriter(artifact_store)
         self.raw_messages = RawMessageWriter(artifact_store)
+        self.analyses = MessageAnalysisWriter(artifact_store)
 
     def run(
         self,
@@ -88,9 +93,16 @@ class LegacyRawBaselineBootstrapper:
                 f"Snapshot contains {queue.failed_count} failed message fetches"
             )
 
-        records = sorted(queue.records.values(), key=lambda record: record.message_id)
+        records = sorted(
+            (
+                record
+                for record in queue.records.values()
+                if record.fetch_status is not MessageFetchStatus.UNAVAILABLE
+            ),
+            key=lambda record: record.message_id,
+        )
         if not records:
-            raise LegacyBaselineBootstrapError("Snapshot contains no discovered messages")
+            raise LegacyBaselineBootstrapError("Snapshot contains no available messages")
         not_fetched = [
             record.message_id
             for record in records
@@ -124,13 +136,20 @@ class LegacyRawBaselineBootstrapper:
         ) -> Mapping[str, Sequence[Mapping[str, Any]]]:
             chunk = records[start:stop]
             payloads: list[Mapping[str, Any]] = []
+            attachments: dict[str, tuple[AttachmentRecord, ...]] = {}
             for record in chunk:
-                payload = self.raw_messages.read(snapshot_run_id, record.message_id)
+                payload = self.raw_messages.read_complete(snapshot_run_id, record.message_id)
                 if payload.get("threadId") != record.thread_id:
                     raise LegacyBaselineBootstrapError(
                         "RAW message threadId differs from discovery evidence"
                     )
                 payloads.append(payload)
+                analysis = self.analyses.read_existing(
+                    snapshot_run_id, account_id, record.message_id
+                )
+                downloaded = downloaded_attachment_records(analysis) if analysis else None
+                if downloaded is not None:
+                    attachments[record.message_id] = downloaded
 
             normalized = normalize_snapshot(
                 account,
@@ -139,6 +158,7 @@ class LegacyRawBaselineBootstrapper:
                 ingested_at=ingested_at,
                 dataset_version=str(snapshot_run_id),
                 source_connector_version=__version__,
+                attachment_records=attachments,
             )
             return {
                 name: normalized.rows(name)

@@ -141,6 +141,30 @@ HTTP 404 / expired history
 
 If the Full Snapshot is `PARTIAL` or `FAILED`, no bootstrap checkpoint is committed.
 
+Run the same command again to continue: the interrupted recovery snapshot is remembered in
+`recovery_snapshot.json` and only missing messages are fetched. It is abandoned after six days,
+because its History frontier would have expired.
+
+After a new snapshot, Current State has to move to the new baseline:
+
+```bash
+gmail-ingest bootstrap-baseline --help
+gmail-ingest project --account-id <account_id> --baseline-run-id <new snapshot run> \
+  --delta-run-id <incremental run> --replace-baseline
+```
+
+## New run after an interruption (since 0.5.0rc9)
+
+Resuming with the printed `--run-id` remains the cheapest option. A new run is safe too: it copies
+the RAW of already applied events from the interrupted run named by each receipt, or fetches it
+again. Keep interrupted runs until a later run has been committed.
+
+## Message unavailable at hydration
+
+When Gmail answers 404 for an added message, the run writes
+`unavailable_messages/<message_id>.json`. Projection then skips the addition and reports it as
+`unavailable_messages`. No deletion is inferred.
+
 ## Receipt schema
 
 ```text

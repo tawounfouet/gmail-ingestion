@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pyingestkit.artifacts.filesystem import LocalArtifactStore
 
+from gmail_ingestion.persistence.history_receipt_store import GmailHistoryReceiptStore
 from gmail_ingestion.persistence.projection_batch_reader import LocalProjectionBatchReader
 from gmail_ingestion.persistence.projection_store import LocalProjectionStore
 from gmail_ingestion.projection import (
@@ -33,6 +34,7 @@ class ProjectCurrentStateResult:
     rebuild_batch_count: int
     promoted: bool
     already_current: bool
+    unavailable_messages: int = 0
 
 
 class ProjectCurrentState:
@@ -44,11 +46,16 @@ class ProjectCurrentState:
         projection_store: LocalProjectionStore,
         *,
         batch_reader: LocalProjectionBatchReader | None = None,
+        receipt_store: GmailHistoryReceiptStore | None = None,
     ) -> None:
         self.artifact_store = artifact_store
         self.projection_store = projection_store
         self.batch_reader = batch_reader or LocalProjectionBatchReader(artifact_store)
-        self.materializer = MessageDeltaProjectionService(artifact_store, projection_store)
+        self.materializer = MessageDeltaProjectionService(
+            artifact_store,
+            projection_store,
+            receipt_store=receipt_store,
+        )
         self.reliability = ProjectionReliabilityService(self.materializer)
 
     def run(
@@ -59,8 +66,13 @@ class ProjectCurrentState:
         baseline_dataset_version: str,
         delta_run_ids: tuple[UUID, ...],
         candidate_only: bool = False,
+        replace_baseline: bool = False,
     ) -> ProjectCurrentStateResult:
-        """Materialize the latest explicit delta frontier and prove rebuild convergence."""
+        """Materialize the latest explicit delta frontier and prove rebuild convergence.
+
+        ``replace_baseline`` accepts a baseline other than the one Current was built from,
+        which is how projection resumes after an expired cursor forced a new snapshot.
+        """
         baseline_account = self.materializer.baseline_reader.read_account(
             baseline_run_id, account_id
         )
@@ -76,7 +88,7 @@ class ProjectCurrentState:
             if rebuild_batches
             else baseline_history_id
         )
-        validate_delta_chain(
+        events = validate_delta_chain(
             account_id=account_id,
             start_history_id=baseline_history_id,
             target_history_id=target_history_id,
@@ -84,12 +96,15 @@ class ProjectCurrentState:
         )
 
         current = self.projection_store.load_current(account_id)
+        from_baseline = False
         if current is not None:
-            if current.baseline_run_id != baseline_run_id:
+            same_baseline = current.baseline_run_id == baseline_run_id
+            if not same_baseline and not replace_baseline:
                 raise ProjectionGapError(
-                    "current projection was built from another normalized baseline"
+                    "current projection was built from another normalized baseline; "
+                    "request its replacement explicitly if a new snapshot was required"
                 )
-            if current.baseline_dataset_version != baseline_dataset_version:
+            if same_baseline and current.baseline_dataset_version != baseline_dataset_version:
                 raise ProjectionGapError(
                     "current projection baseline dataset version does not match request"
                 )
@@ -97,7 +112,7 @@ class ProjectCurrentState:
                 raise ProjectionGapError(
                     "requested target precedes the current projection frontier"
                 )
-            if target_history_id == current.projected_checkpoint_history_id:
+            if same_baseline and target_history_id == current.projected_checkpoint_history_id:
                 version = self.projection_store.load_version(
                     account_id,
                     current.projection_id,
@@ -118,11 +133,21 @@ class ProjectCurrentState:
                     promoted=True,
                     already_current=True,
                 )
-            input_history_id = current.projected_checkpoint_history_id
-            incremental_batches = _suffix_from_frontier(
-                rebuild_batches,
-                input_history_id,
+            from_baseline = not (
+                same_baseline
+                and self.materializer.dataset_store.is_current_reducer_version(
+                    account_id, current.projection_id
+                )
             )
+            if from_baseline:
+                input_history_id = baseline_history_id
+                incremental_batches = rebuild_batches
+            else:
+                input_history_id = current.projected_checkpoint_history_id
+                incremental_batches = _suffix_from_frontier(
+                    rebuild_batches,
+                    input_history_id,
+                )
         else:
             input_history_id = baseline_history_id
             incremental_batches = rebuild_batches
@@ -133,6 +158,7 @@ class ProjectCurrentState:
             baseline_dataset_version=baseline_dataset_version,
             input_checkpoint_history_id=input_history_id,
             projected_checkpoint_history_id=target_history_id,
+            from_baseline=from_baseline,
         )
         qualification = self.reliability.materialize_and_qualify(
             plan,
@@ -160,6 +186,7 @@ class ProjectCurrentState:
             rebuild_batch_count=qualification.convergence.rebuild_batch_count,
             promoted=promoted,
             already_current=False,
+            unavailable_messages=len(self.materializer.unavailable_messages(events)),
         )
 
 

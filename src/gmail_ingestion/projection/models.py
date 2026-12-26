@@ -96,6 +96,10 @@ class ProjectionPlan:
                 "projection_id does not match the deterministic projection identity"
             )
 
+    def is_same_work(self, other: ProjectionPlan) -> bool:
+        """Compare what is computed, regardless of when it was planned."""
+        return replace(other, created_at=self.created_at) == self
+
 
 @dataclass(frozen=True, slots=True)
 class ProjectionState:

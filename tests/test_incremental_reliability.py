@@ -184,6 +184,7 @@ def test_same_run_restart_replays_frozen_pages_and_finishes_pending_event(
             checkpoints,
             receipt_store=receipts,
             client_factory=_factory(history, first_messages),
+            retry_sleep=lambda _: None,
         ).run(run_id=RUN_ID)
 
     assert len(history.calls) == 2
@@ -231,6 +232,7 @@ def test_cross_run_receipt_skips_already_applied_effect(tmp_path: Path) -> None:
         source_page_token=None,
     )[0]
     receipts.mark_applied(prior_event, applied_at=T1)
+    RawMessageWriter(artifacts).write(RUN_ID, "m1", {"id": "m1", "threadId": "t1"})
 
     history = _History({None: page})
     messages = _Messages({})
@@ -244,6 +246,7 @@ def test_cross_run_receipt_skips_already_applied_effect(tmp_path: Path) -> None:
 
     assert result.replayed_events == 1
     assert result.messages_hydrated == 0
+    assert result.messages_reused == 1
     assert messages.calls == []
     event_files = list(
         (artifacts.run_root("gmail.history", RUN_B) / "history_events").glob("*.json")

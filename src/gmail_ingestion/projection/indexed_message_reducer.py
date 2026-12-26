@@ -23,7 +23,14 @@ from .message_reducer import (
 
 
 class IndexedMessageProjectionReducer(MessageProjectionReducer):
-    """Apply Gmail History deltas to per-message indexes, preserving v1 semantics."""
+    """Apply Gmail History deltas to per-message indexes, preserving v1 semantics.
+
+    ``excluded_label_ids`` bounds the projection: a message leaves it as soon as it carries
+    one of these labels, and comes back from the RAW captured when the label is removed.
+    """
+
+    def __init__(self, *, excluded_label_ids: frozenset[str] = frozenset()) -> None:
+        self.excluded_label_ids = excluded_label_ids
 
     def reduce(
         self,
@@ -44,6 +51,10 @@ class IndexedMessageProjectionReducer(MessageProjectionReducer):
                     )
                 index.setdefault(message_id, []).append(row)
 
+        for message_id, labels in list(groups["message_labels"].items()):
+            if self._is_excluded(labels):
+                _drop(groups, message_id)
+
         seen_event_ids: set[str] = set()
         duplicates = 0
         for delta in sorted(deltas, key=_delta_sort_key):
@@ -58,30 +69,22 @@ class IndexedMessageProjectionReducer(MessageProjectionReducer):
                     raise MessageProjectionReductionError(
                         f"MESSAGE_ADDED {event.event_id} requires normalized rows"
                     )
-                for name in MESSAGE_PROJECTION_TABLES:
-                    incoming = delta.normalized_rows.get(name, ())
-                    for row in incoming:
-                        if row.get("message_id") != message_id:
-                            raise MessageProjectionReductionError(
-                                f"{name} contains rows for another message"
-                            )
-                    if incoming:
-                        groups[name][message_id] = list(incoming)
-                    else:
-                        groups[name].pop(message_id, None)
+                self._replace(groups, message_id, delta.normalized_rows)
             elif event.event_type is GmailHistoryEventType.MESSAGE_DELETED:
                 if delta.normalized_rows is not None:
                     raise MessageProjectionReductionError(
                         f"MESSAGE_DELETED {event.event_id} must not carry normalized rows"
                     )
-                for name in MESSAGE_PROJECTION_TABLES:
-                    groups[name].pop(message_id, None)
+                _drop(groups, message_id)
             elif event.event_type is GmailHistoryEventType.LABEL_ADDED:
                 if event.label_id is None:
                     raise MessageProjectionReductionError("LABEL_ADDED requires label_id")
+                if event.label_id in self.excluded_label_ids:
+                    _drop(groups, message_id)
+                    continue
                 if not groups["messages"].get(message_id):
                     continue
-                labels = groups["message_labels"].get(message_id, ())
+                labels = groups["message_labels"].get(message_id, [])
                 prior = next(
                     (row for row in labels if row.get("label_id") == event.label_id),
                     None,
@@ -110,6 +113,13 @@ class IndexedMessageProjectionReducer(MessageProjectionReducer):
             elif event.event_type is GmailHistoryEventType.LABEL_REMOVED:
                 if event.label_id is None:
                     raise MessageProjectionReductionError("LABEL_REMOVED requires label_id")
+                if (
+                    event.label_id in self.excluded_label_ids
+                    and delta.normalized_rows is not None
+                    and not groups["messages"].get(message_id)
+                ):
+                    self._replace(groups, message_id, delta.normalized_rows)
+                    continue
                 prior_labels = groups["message_labels"].get(message_id)
                 if prior_labels:
                     remaining = [
@@ -133,3 +143,31 @@ class IndexedMessageProjectionReducer(MessageProjectionReducer):
             for name in MESSAGE_PROJECTION_TABLES
         }
         return _sort_tables(result), duplicates
+
+    def _replace(
+        self,
+        groups: dict[str, dict[str, list[Mapping[str, Any]]]],
+        message_id: str,
+        normalized_rows: Mapping[str, Sequence[Mapping[str, Any]]],
+    ) -> None:
+        for name in MESSAGE_PROJECTION_TABLES:
+            incoming = normalized_rows.get(name, ())
+            for row in incoming:
+                if row.get("message_id") != message_id:
+                    raise MessageProjectionReductionError(
+                        f"{name} contains rows for another message"
+                    )
+            if incoming:
+                groups[name][message_id] = list(incoming)
+            else:
+                groups[name].pop(message_id, None)
+        if self._is_excluded(groups["message_labels"].get(message_id, ())):
+            _drop(groups, message_id)
+
+    def _is_excluded(self, labels: Sequence[Mapping[str, Any]]) -> bool:
+        return any(row.get("label_id") in self.excluded_label_ids for row in labels)
+
+
+def _drop(groups: dict[str, dict[str, list[Mapping[str, Any]]]], message_id: str) -> None:
+    for name in MESSAGE_PROJECTION_TABLES:
+        groups[name].pop(message_id, None)

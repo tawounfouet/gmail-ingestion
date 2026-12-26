@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
+from uuid import UUID
 
 from pyingestkit.artifacts.base import ArtifactStore
-from pyingestkit.core.exceptions import StorageError
 
 from gmail_ingestion._version import __version__
 from gmail_ingestion.domain import (
+    SPAM_TRASH_LABEL_IDS,
     GmailAccount,
     GmailHistoryEvent,
     GmailHistoryEventType,
     HistoryProcessingStatus,
 )
+from gmail_ingestion.manifest import ManifestWriter
 from gmail_ingestion.normalization import normalize_snapshot
+from gmail_ingestion.persistence.history_receipt_store import GmailHistoryReceiptStore
+from gmail_ingestion.persistence.incremental_mutation_writer import IncrementalMutationWriter
 from gmail_ingestion.persistence.projection_dataset_store import (
     LocalProjectionDatasetStore,
     NormalizedBaselineReader,
@@ -52,14 +56,18 @@ class MessageDeltaProjectionService:
         baseline_reader: NormalizedBaselineReader | None = None,
         dataset_store: LocalProjectionDatasetStore | None = None,
         reducer: MessageProjectionReducer | None = None,
+        receipt_store: GmailHistoryReceiptStore | None = None,
     ) -> None:
         self.artifact_store = artifact_store
         self.projection_store = projection_store
         self.foundation = ProjectionFoundationService(projection_store)
         self.baseline_reader = baseline_reader or NormalizedBaselineReader(artifact_store)
         self.dataset_store = dataset_store or LocalProjectionDatasetStore(projection_store)
-        self.reducer = reducer or IndexedMessageProjectionReducer()
+        self.reducer = reducer
+        self.receipt_store = receipt_store
         self.raw_messages = RawMessageWriter(artifact_store)
+        self.mutations = IncrementalMutationWriter(artifact_store)
+        self.snapshot_manifests = ManifestWriter(artifact_store)
 
     def materialize(
         self,
@@ -68,12 +76,17 @@ class MessageDeltaProjectionService:
     ) -> MessageProjectionResult:
         """Build and validate a message projection without contacting Gmail."""
         candidate = self.projection_store.load_candidate(plan.account_id, plan.projection_id)
+        if candidate is not None:
+            if candidate.state.status is ProjectionStatus.FAILED or not (
+                candidate.plan.is_same_work(plan)
+            ):
+                # Never published, so an earlier attempt cannot stand in the way of this one.
+                self.projection_store.discard_candidate(plan.account_id, plan.projection_id)
+                candidate = None
+            else:
+                plan = candidate.plan
         if candidate is None:
             candidate = self.foundation.create_candidate(plan, created_at=plan.created_at)
-        elif candidate.plan != plan:
-            raise MessageProjectionMaterializationError(
-                "Persisted projection candidate does not match requested plan"
-            )
 
         if candidate.state.status is ProjectionStatus.NEW:
             candidate = self.foundation.begin_build(
@@ -112,7 +125,10 @@ class MessageDeltaProjectionService:
             )
 
         try:
-            if plan.predecessor_projection_id is None:
+            predecessor = self._extended_projection(plan)
+            previous_threads: Sequence[Mapping[str, Any]] = ()
+            starting_tables: Mapping[str, Sequence[Mapping[str, Any]]]
+            if predecessor is None:
                 baseline = self.baseline_reader.read(plan.baseline_run_id, plan.account_id)
                 starting_tables = baseline.tables
                 account = baseline.account
@@ -122,21 +138,23 @@ class MessageDeltaProjectionService:
                 )
                 starting_tables = self.dataset_store.read_version(
                     plan.account_id,
-                    plan.predecessor_projection_id,
+                    predecessor,
                     table_names=CURRENT_PROJECTION_TABLES,
                 )
+                previous_threads = starting_tables["threads"]
             prepared = self._prepare_deltas(
                 plan,
                 account,
                 events,
                 start_history_id=plan.input_checkpoint_history_id,
             )
-            rows, duplicates = self.reducer.reduce(starting_tables, prepared)
+            rows, duplicates = self._reducer_for(plan).reduce(starting_tables, prepared)
             rows["threads"] = recompute_threads(
                 plan.account_id,
                 rows["messages"],
                 rows["message_recipients"],
                 events,
+                previous_threads=previous_threads,
             )
             digest = logical_projection_digest(
                 rows,
@@ -165,6 +183,32 @@ class MessageDeltaProjectionService:
             digest,
             duplicate_events_ignored=duplicates,
             row_counts=dict(write_result.row_counts),
+        )
+
+    def _extended_projection(self, plan: ProjectionPlan) -> str | None:
+        """Return the published projection this plan extends, None to start from baseline."""
+        if plan.predecessor_projection_id is None:
+            return None
+        version = self.projection_store.load_version(
+            plan.account_id, plan.predecessor_projection_id
+        )
+        if (
+            version is None
+            or version.plan.baseline_run_id != plan.baseline_run_id
+            or version.plan.projected_checkpoint_history_id != plan.input_checkpoint_history_id
+        ):
+            return None
+        return plan.predecessor_projection_id
+
+    def _reducer_for(self, plan: ProjectionPlan) -> MessageProjectionReducer:
+        """Bound Current to the Spam/Trash scope its baseline snapshot was taken with."""
+        if self.reducer is not None:
+            return self.reducer
+        snapshot = self.snapshot_manifests.load_payload(plan.baseline_run_id) or {}
+        return IndexedMessageProjectionReducer(
+            excluded_label_ids=(
+                frozenset() if snapshot.get("include_spam_trash") is True else SPAM_TRASH_LABEL_IDS
+            )
         )
 
     def _recover_complete_candidate(
@@ -225,7 +269,7 @@ class MessageDeltaProjectionService:
             events,
             start_history_id=start_history_id,
         )
-        rows, _ = self.reducer.reduce(baseline.tables, prepared)
+        rows, _ = self._reducer_for(plan).reduce(baseline.tables, prepared)
         rows["threads"] = recompute_threads(
             plan.account_id,
             rows["messages"],
@@ -259,70 +303,74 @@ class MessageDeltaProjectionService:
 
         prepared: list[PreparedMessageDelta] = []
         for event in ordered:
-            try:
+            _validate_event(plan, event, start_history_id=start_history_id)
+            if not _needs_content(event):
+                prepared.append(PreparedMessageDelta(event=event))
+                continue
+            payload = self._raw_payload(event)
+            if payload is not None:
                 prepared.append(
-                    self._prepare_delta(
-                        plan,
-                        account,
-                        event,
-                        start_history_id=start_history_id,
+                    PreparedMessageDelta(
+                        event=event,
+                        normalized_rows=_normalize_event(plan, account, event, payload),
                     )
                 )
-            except MessageProjectionMaterializationError as exc:
-                if (
-                    event.event_type is GmailHistoryEventType.MESSAGE_ADDED
-                    and event.event_id in superseded_add_ids
-                    and "Persisted RAW message is required" in str(exc)
-                ):
-                    continue
-                raise
+            elif event.event_type is GmailHistoryEventType.LABEL_REMOVED:
+                prepared.append(PreparedMessageDelta(event=event))
+            elif event.event_id not in superseded_add_ids and not self._is_unavailable(event):
+                raise MessageProjectionMaterializationError(
+                    f"Persisted RAW message is required for MESSAGE_ADDED {event.message_id!r}"
+                )
         return prepared
 
-    def _prepare_delta(
-        self,
-        plan: ProjectionPlan,
-        account: GmailAccount,
-        event: GmailHistoryEvent,
-        *,
-        start_history_id: str,
-    ) -> PreparedMessageDelta:
-        _validate_event(
-            plan,
-            event,
-            start_history_id=start_history_id,
-        )
-        if event.event_type in {
-            GmailHistoryEventType.MESSAGE_DELETED,
-            GmailHistoryEventType.LABEL_ADDED,
-            GmailHistoryEventType.LABEL_REMOVED,
-        }:
-            return PreparedMessageDelta(event=event)
-
-        if event.event_type is not GmailHistoryEventType.MESSAGE_ADDED:
-            raise MessageProjectionMaterializationError(
-                f"Unsupported projection event {event.event_type.value}"
+    def unavailable_messages(self, events: Sequence[GmailHistoryEvent]) -> tuple[str, ...]:
+        """List messages Gmail reported but no longer had when they were hydrated."""
+        final: dict[str, GmailHistoryEvent] = {}
+        for event in sorted(events, key=_event_sort_key):
+            if _needs_content(event) or event.event_type is GmailHistoryEventType.MESSAGE_DELETED:
+                final[event.message_id] = event
+        return tuple(
+            sorted(
+                message_id
+                for message_id, event in final.items()
+                if event.event_type is not GmailHistoryEventType.MESSAGE_DELETED
+                and self._raw_run_id(event) is None
+                and self._is_unavailable(event)
             )
-
-        try:
-            payload = self.raw_messages.read(event.run_id, event.message_id)
-        except (StorageError, ValueError) as exc:
-            raise MessageProjectionMaterializationError(
-                f"Persisted RAW message is required for MESSAGE_ADDED {event.message_id!r}"
-            ) from exc
-
-        normalized = normalize_snapshot(
-            account,
-            (),
-            (payload,),
-            ingested_at=event.observed_at,
-            dataset_version=plan.projection_id,
-            source_connector_version=__version__,
         )
-        rows = {
-            name: normalized.rows(name)
-            for name in MESSAGE_PROJECTION_TABLES
-        }
-        return PreparedMessageDelta(event=event, normalized_rows=rows)
+
+    def _raw_payload(self, event: GmailHistoryEvent) -> Mapping[str, Any] | None:
+        run_id = self._raw_run_id(event)
+        return None if run_id is None else self.raw_messages.read_complete(run_id, event.message_id)
+
+    def _raw_run_id(self, event: GmailHistoryEvent) -> UUID | None:
+        """Find the run holding the message captured for this event.
+
+        Runs written before 0.5.0rc9 may have replayed an event whose RAW stayed in the
+        interrupted run that first processed it; the durable receipt names that run.
+        """
+        return next(
+            (
+                run_id
+                for run_id in self._evidence_runs(event)
+                if self.raw_messages.exists(run_id, event.message_id)
+            ),
+            None,
+        )
+
+    def _is_unavailable(self, event: GmailHistoryEvent) -> bool:
+        return any(
+            self.mutations.is_unavailable_message(run_id, event.message_id)
+            for run_id in self._evidence_runs(event)
+        )
+
+    def _evidence_runs(self, event: GmailHistoryEvent) -> Iterator[UUID]:
+        yield event.run_id
+        if self.receipt_store is None:
+            return
+        receipt = self.receipt_store.load(event.account_id, event.event_id)
+        if receipt is not None and receipt.source_run_id != event.run_id:
+            yield receipt.source_run_id
 
     def _best_effort_fail(self, plan: ProjectionPlan, reason: str) -> None:
         candidate = self.projection_store.load_candidate(plan.account_id, plan.projection_id)
@@ -338,6 +386,30 @@ class MessageDeltaProjectionService:
             )
         except Exception:  # noqa: BLE001 - failure evidence must not mask original error
             pass
+
+
+def _needs_content(event: GmailHistoryEvent) -> bool:
+    return event.event_type is GmailHistoryEventType.MESSAGE_ADDED or (
+        event.event_type is GmailHistoryEventType.LABEL_REMOVED
+        and event.label_id in SPAM_TRASH_LABEL_IDS
+    )
+
+
+def _normalize_event(
+    plan: ProjectionPlan,
+    account: GmailAccount,
+    event: GmailHistoryEvent,
+    payload: Mapping[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    normalized = normalize_snapshot(
+        account,
+        (),
+        (payload,),
+        ingested_at=event.observed_at,
+        dataset_version=plan.projection_id,
+        source_connector_version=__version__,
+    )
+    return {name: normalized.rows(name) for name in MESSAGE_PROJECTION_TABLES}
 
 
 def _validate_event(

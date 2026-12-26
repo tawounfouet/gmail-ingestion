@@ -142,7 +142,8 @@ class MessageDiscoveryQueue:
         return (
             record
             for record in self.records.values()
-            if record.fetch_status is not MessageFetchStatus.FETCHED
+            if record.fetch_status
+            not in {MessageFetchStatus.FETCHED, MessageFetchStatus.UNAVAILABLE}
         )
 
     def pending(self) -> tuple[MessageDiscoveryRecord, ...]:
@@ -176,6 +177,25 @@ class MessageDiscoveryQueue:
             last_fetch_at=datetime.now(UTC),
             error_code=error_code,
             error_message=error_message,
+        )
+
+    def mark_unavailable(self, message_id: str, *, attempts: int) -> None:
+        """Record that Gmail no longer has a message it listed earlier."""
+        record = self._record(message_id)
+        self.records[message_id] = replace(
+            record,
+            fetch_status=MessageFetchStatus.UNAVAILABLE,
+            fetch_attempts=record.fetch_attempts + attempts,
+            last_fetch_at=datetime.now(UTC),
+            error_code="MESSAGE_UNAVAILABLE",
+            error_message="Gmail message no longer exists",
+        )
+
+    @property
+    def unavailable_count(self) -> int:
+        return sum(
+            record.fetch_status is MessageFetchStatus.UNAVAILABLE
+            for record in self.records.values()
         )
 
     @property

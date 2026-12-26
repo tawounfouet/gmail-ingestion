@@ -4,6 +4,52 @@ All notable changes to Gmail Ingestion are documented in this file.
 
 The project follows Semantic Versioning with pre-release milestones during the pre-1.0 phase.
 
+## 0.5.0rc9 - Interruption-Safe Ingestion and Projection
+
+### Fixed: incremental synchronization
+
+- A new run started after an interrupted one now carries over the RAW of the events it replays. Previously the RAW stayed in the interrupted run and `project` was blocked for good. `project` also finds the RAW of runs already in that state through the durable receipts (`--checkpoint-root`).
+- Transient Gmail errors (429, rate-limit 403, 5xx, network) are retried with backoff on every read, `Retry-After` included. Permanent errors fail at once.
+- `snapshot` and `incremental` print the `--run-id` to resume when they fail.
+- Checkpoint commit, checkpoint invalidation and projection promotion hold an exclusive lock.
+
+### Fixed: snapshots
+
+- A message deleted between discovery and hydration is recorded as `UNAVAILABLE` and no longer makes the snapshot `PARTIAL`. The manifest gains `messages_unavailable`. Resuming an existing `PARTIAL` snapshot that only failed on such messages completes it.
+- Automatic resynchronization resumes its interrupted snapshot for up to six days instead of starting over.
+- RAW files are published atomically, and a file truncated by an earlier crash is set aside in `quarantine/` and fetched again.
+- Commands write artifacts readable by their owner only.
+
+### Fixed: normalization
+
+- Malformed RFC 2047 headers keep their source value instead of aborting the snapshot.
+- Addresses are split before encoded names are decoded, so `Dupont, Jean` stays one sender.
+- Large text bodies that Gmail serves through an `attachmentId` are fetched and stored beside the RAW message, which stays exactly as returned by Gmail.
+- The projection baseline reports downloaded attachments with their hash and location.
+
+### Fixed: Current State projection
+
+- A projection following a label change no longer fails with `ProjectionConvergenceError`: thread History frontiers are carried from the previous projection.
+- `--candidate-only` followed by promotion works, and a failed or outdated candidate is computed again.
+- A message that Gmail reported but answered 404 for no longer blocks `project`. The new `unavailable_messages` output counts them, and no deletion is invented.
+- Current keeps the Spam/Trash scope of its baseline snapshot: by default, spam never enters, trashed messages leave, and restored messages come back.
+- `project --replace-baseline` replaces a Current built from another baseline, which is required after an expired cursor.
+- Reading persisted timestamps is about 30 times faster; projecting one message onto 8,000 takes about a third of the previous time.
+
+### Upgrade notes
+
+- No schema version, OAuth scope or persisted artifact format is withdrawn.
+- A Current State promoted by an earlier release is recomputed from its baseline by the next projection.
+- `bootstrap-baseline` refuses to resume or reuse a baseline written by another connector version, as before. A completed baseline stays usable by `project`.
+- Text bodies missing from older snapshots are recovered only by a new snapshot.
+- Restorations from Spam or Trash processed by older releases have no captured RAW; only a new snapshot brings those messages back.
+
+### Known limits
+
+- `project` still loads the whole mailbox in memory.
+- `--after` and `--before` are passed to Gmail as calendar dates, whose time zone Gmail decides.
+- Stable 0.5.0 remains blocked pending real-mailbox qualification, including an interrupted run.
+
 ## 0.5.0rc7 - Indexed Current State Projection
 
 - Replace per-event, all-table list scans with message-id indexed delta reduction.

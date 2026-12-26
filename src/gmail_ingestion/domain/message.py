@@ -13,6 +13,7 @@ class MessageFetchStatus(StrEnum):
     PENDING = "PENDING"
     FETCHED = "FETCHED"
     FAILED = "FAILED"
+    UNAVAILABLE = "UNAVAILABLE"
 
 
 @dataclass(frozen=True, slots=True)

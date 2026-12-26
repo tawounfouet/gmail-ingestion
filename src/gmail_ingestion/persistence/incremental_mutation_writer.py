@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from uuid import UUID
+
 from pyingestkit.artifacts.base import ArtifactStore
+from pyingestkit.artifacts.naming import safe_component
+from pyingestkit.core.exceptions import StorageError
 
 from gmail_ingestion.sync import MessageLabelMutation, MessageTombstone
 
@@ -25,6 +30,27 @@ class IncrementalMutationWriter:
         )
         return str(path)
 
+    def write_unavailable_message(
+        self, run_id: UUID, message_id: str, *, observed_at: datetime
+    ) -> None:
+        """Record that Gmail answered 404 when this run tried to hydrate a message."""
+        self.store.write_json(
+            self.job_id,
+            run_id,
+            _unavailable_path(message_id),
+            {"message_id": message_id, "observed_at": observed_at.isoformat()},
+        )
+
+    def is_unavailable_message(self, run_id: UUID, message_id: str) -> bool:
+        """Return whether this run proved that a message no longer existed."""
+        try:
+            self.store.read_bytes(
+                self.store.uri_for(self.job_id, run_id, _unavailable_path(message_id))
+            )
+        except StorageError:
+            return False
+        return True
+
     def write_label_mutation(self, mutation: MessageLabelMutation) -> str:
         path = self.store.write_json(
             self.job_id,
@@ -33,3 +59,7 @@ class IncrementalMutationWriter:
             mutation.to_payload(),
         )
         return str(path)
+
+
+def _unavailable_path(message_id: str) -> str:
+    return f"unavailable_messages/{safe_component(message_id)}.json"

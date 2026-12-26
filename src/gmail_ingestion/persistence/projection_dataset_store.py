@@ -9,6 +9,7 @@ import os
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -17,7 +18,10 @@ from pyingestkit.artifacts.base import ArtifactStore
 from pyingestkit.core.exceptions import StorageError
 
 from gmail_ingestion.domain import GmailAccount
-from gmail_ingestion.projection.message_delta import MESSAGE_PROJECTION_TABLES
+from gmail_ingestion.projection.message_delta import (
+    MESSAGE_PROJECTION_TABLES,
+    PROJECTION_REDUCER_VERSION,
+)
 from gmail_ingestion.schemas import NORMALIZED_SCHEMA_VERSION, TABLE_CONTRACTS, TABLE_SORT_KEYS
 
 from .projection_store import LocalProjectionStore, ProjectionStoreError
@@ -106,10 +110,7 @@ class NormalizedBaselineReader:
         pa = importlib.import_module("pyarrow")
         pq = importlib.import_module("pyarrow.parquet")
         table = pq.read_table(pa.BufferReader(raw))
-        rows = table.to_pylist()
-        if not isinstance(rows, list):
-            raise ProjectionDatasetError(f"Baseline table {table_name!r} is invalid")
-        return [cast(dict[str, Any], row) for row in rows]
+        return _decode_rows(table)
 
     def iter_verified_segmented_table(
         self,
@@ -210,7 +211,7 @@ class NormalizedBaselineReader:
             observed_segment_rows = 0
             parquet = pq.ParquetFile(pa.BufferReader(raw))
             for batch in parquet.iter_batches(batch_size=max_rows_per_batch):
-                decoded = cast(list[dict[str, Any]], batch.to_pylist())
+                decoded = _decode_rows(pa.Table.from_batches([batch]))
                 if not decoded:
                     continue
                 observed_segment_rows += len(decoded)
@@ -300,6 +301,7 @@ class LocalProjectionDatasetStore:
             "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
             "account_id": account_id,
             "projection_id": projection_id,
+            "reducer_version": PROJECTION_REDUCER_VERSION,
             "tables": list(table_names),
             "row_counts": row_counts,
             "logical_digest": logical_digest,
@@ -332,17 +334,19 @@ class LocalProjectionDatasetStore:
         """Read complete candidate data evidence when present."""
         if not self.projection_store.candidate_data_exists(account_id, projection_id):
             return None
-        path = (
+        return _read_data_manifest(
             self.projection_store.candidate_data_dir(account_id, projection_id)
-            / "projection-data.json"
         )
+
+    def is_current_reducer_version(self, account_id: str, projection_id: str) -> bool:
+        """Whether a promoted version was computed with today's normalization rules."""
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ProjectionDatasetError("candidate projection-data manifest is invalid") from exc
-        if not isinstance(payload, dict):
-            raise ProjectionDatasetError("candidate projection-data manifest must be an object")
-        return cast(Mapping[str, Any], payload)
+            manifest = _read_data_manifest(
+                self.projection_store.version_data_dir(account_id, projection_id)
+            )
+        except (ProjectionDatasetError, ProjectionStoreError):
+            return False
+        return manifest.get("reducer_version") == PROJECTION_REDUCER_VERSION
 
     def read_version(
         self,
@@ -356,6 +360,16 @@ class LocalProjectionDatasetStore:
         return _read_projection_tables(root, table_names)
 
 
+def _read_data_manifest(root: Path) -> Mapping[str, Any]:
+    try:
+        payload = json.loads((root / "projection-data.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ProjectionDatasetError("projection-data manifest is invalid") from exc
+    if not isinstance(payload, dict):
+        raise ProjectionDatasetError("projection-data manifest must be an object")
+    return cast(Mapping[str, Any], payload)
+
+
 def _read_projection_tables(
     root: Path,
     table_names: Sequence[str],
@@ -367,9 +381,29 @@ def _read_projection_tables(
         path = root / "normalized" / f"{name}.parquet"
         if not path.is_file():
             raise ProjectionDatasetError(f"Missing projected table {name!r}")
-        rows = pq.read_table(pa.BufferReader(path.read_bytes())).to_pylist()
-        result[name] = [cast(dict[str, Any], row) for row in rows]
+        result[name] = _decode_rows(pq.read_table(pa.BufferReader(path.read_bytes())))
     return result
+
+
+def _decode_rows(table: Any) -> list[dict[str, Any]]:
+    """Convert an Arrow table to rows, faster than ``to_pylist`` on UTC timestamps.
+
+    Without pytz installed, pyarrow retries importing it for every single timestamp, which
+    took most of the projection time.
+    """
+    pa = importlib.import_module("pyarrow")
+    names = table.column_names
+    columns = []
+    for field in table.schema:
+        column = table.column(field.name)
+        if pa.types.is_timestamp(field.type) and field.type.tz == "UTC":
+            naive = column.cast(pa.timestamp(field.type.unit)).to_pylist()
+            columns.append(
+                [None if value is None else value.replace(tzinfo=UTC) for value in naive]
+            )
+        else:
+            columns.append(column.to_pylist())
+    return [dict(zip(names, values, strict=True)) for values in zip(*columns, strict=True)]
 
 
 def _validate_projection_tables(

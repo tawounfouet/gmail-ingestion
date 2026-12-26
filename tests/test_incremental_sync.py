@@ -395,6 +395,7 @@ def test_hydration_failure_never_advances_committed_checkpoint(tmp_path: Path) -
             artifacts,
             checkpoints,
             client_factory=_factory(history, messages),
+            retry_sleep=lambda _: None,
         ).run(run_id=RUN_ID)
 
     committed = checkpoints.load_committed(ACCOUNT_ID)
