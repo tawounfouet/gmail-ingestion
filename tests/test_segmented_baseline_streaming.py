@@ -11,6 +11,7 @@ from uuid import UUID
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from pyingestkit.core.exceptions import StorageError
 
 from gmail_ingestion.persistence.projection_dataset_store import (
     NormalizedBaselineReader,
@@ -32,7 +33,10 @@ class _Store:
 
     def read_bytes(self, uri: str) -> bytes:
         self.reads.append(uri)
-        return self.payloads[uri]
+        try:
+            return self.payloads[uri]
+        except KeyError as exc:
+            raise StorageError(uri) from exc
 
 
 def _fixture_data(
@@ -100,7 +104,7 @@ def test_iterator_yields_bounded_rows_and_preserves_existing_eager_result() -> N
     remaining = list(iterator)
     assert all(0 < len(chunk) <= 2 for chunk in remaining)
     assert first + [row for chunk in remaining for row in chunk] == rows
-    assert reader._read_segmented_table(RUN, TABLE) == rows
+    assert reader._read_table(RUN, TABLE) == rows
 
 
 def test_iterator_rejects_corrupted_later_segment_before_emitting_its_rows() -> None:

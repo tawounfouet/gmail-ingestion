@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import shutil
+from bisect import bisect_right
+from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
 from uuid import UUID
 
 from pyingestkit.artifacts.base import ArtifactStore
@@ -24,13 +30,17 @@ from gmail_ingestion.persistence.projection_dataset_store import (
     LocalProjectionDatasetStore,
     NormalizedBaselineReader,
     ProjectionDatasetError,
+    ProjectionTableWriter,
+    decode_rows,
+    projection_tables_digest,
+    thread_members,
+    thread_participants,
 )
 from gmail_ingestion.persistence.projection_store import LocalProjectionStore
 from gmail_ingestion.persistence.raw_message_writer import RawMessageWriter
-from gmail_ingestion.projection.digest import logical_projection_digest
+from gmail_ingestion.persistence.table_spill import TableSpill, range_bounds
 from gmail_ingestion.projection.indexed_message_reducer import IndexedMessageProjectionReducer
 from gmail_ingestion.projection.message_delta import (
-    CURRENT_PROJECTION_TABLES,
     MESSAGE_PROJECTION_TABLES,
     MessageProjectionResult,
     PreparedMessageDelta,
@@ -38,11 +48,22 @@ from gmail_ingestion.projection.message_delta import (
 from gmail_ingestion.projection.message_reducer import MessageProjectionReducer
 from gmail_ingestion.projection.models import ProjectionPlan, ProjectionStatus
 from gmail_ingestion.projection.service import ProjectionFoundationService
-from gmail_ingestion.projection.thread_reducer import recompute_threads
+from gmail_ingestion.projection.thread_reducer import projection_time, recompute_threads
+
+# Messages, or threads, decoded at the same time while projecting.
+DEFAULT_RANGE_SIZE = 1000
 
 
 class MessageProjectionMaterializationError(RuntimeError):
     """Raised when persisted message deltas cannot produce a safe current-state projection."""
+
+
+@dataclass(frozen=True, slots=True)
+class _BuiltProjection:
+    directory: Path
+    row_counts: Mapping[str, int]
+    logical_digest: str
+    duplicate_events_ignored: int
 
 
 class MessageDeltaProjectionService:
@@ -57,7 +78,9 @@ class MessageDeltaProjectionService:
         dataset_store: LocalProjectionDatasetStore | None = None,
         reducer: MessageProjectionReducer | None = None,
         receipt_store: GmailHistoryReceiptStore | None = None,
+        range_size: int = DEFAULT_RANGE_SIZE,
     ) -> None:
+        self.range_size = range_size
         self.artifact_store = artifact_store
         self.projection_store = projection_store
         self.foundation = ProjectionFoundationService(projection_store)
@@ -99,15 +122,7 @@ class MessageDeltaProjectionService:
             if recovered is not None:
                 return recovered
         elif candidate.state.status is ProjectionStatus.READY:
-            rows = self.dataset_store.read_candidate(
-                plan.account_id,
-                plan.projection_id,
-                table_names=CURRENT_PROJECTION_TABLES,
-            )
-            digest = logical_projection_digest(
-                rows,
-                table_names=CURRENT_PROJECTION_TABLES,
-            )
+            digest = self._candidate_digest(plan)
             if candidate.state.logical_digest != digest:
                 raise MessageProjectionMaterializationError(
                     "READY projection candidate data does not match persisted logical digest"
@@ -115,7 +130,7 @@ class MessageDeltaProjectionService:
             return _result(
                 plan,
                 events,
-                rows,
+                self._candidate_row_counts(plan),
                 digest,
                 duplicate_events_ignored=_duplicate_count(events),
             )
@@ -125,48 +140,21 @@ class MessageDeltaProjectionService:
             )
 
         try:
-            predecessor = self._extended_projection(plan)
-            previous_threads: Sequence[Mapping[str, Any]] = ()
-            starting_tables: Mapping[str, Sequence[Mapping[str, Any]]]
-            if predecessor is None:
-                baseline = self.baseline_reader.read(plan.baseline_run_id, plan.account_id)
-                starting_tables = baseline.tables
-                account = baseline.account
-            else:
-                account = self.baseline_reader.read_account(
-                    plan.baseline_run_id, plan.account_id
+            with self._staging(plan) as staging:
+                built = self._build(
+                    plan,
+                    events,
+                    staging,
+                    predecessor=self._extended_projection(plan),
+                    start_history_id=plan.input_checkpoint_history_id,
                 )
-                starting_tables = self.dataset_store.read_version(
+                self.dataset_store.publish_candidate(
                     plan.account_id,
-                    predecessor,
-                    table_names=CURRENT_PROJECTION_TABLES,
+                    plan.projection_id,
+                    built.directory,
+                    built.row_counts,
+                    logical_digest=built.logical_digest,
                 )
-                previous_threads = starting_tables["threads"]
-            prepared = self._prepare_deltas(
-                plan,
-                account,
-                events,
-                start_history_id=plan.input_checkpoint_history_id,
-            )
-            rows, duplicates = self._reducer_for(plan).reduce(starting_tables, prepared)
-            rows["threads"] = recompute_threads(
-                plan.account_id,
-                rows["messages"],
-                rows["message_recipients"],
-                events,
-                previous_threads=previous_threads,
-            )
-            digest = logical_projection_digest(
-                rows,
-                table_names=CURRENT_PROJECTION_TABLES,
-            )
-            write_result = self.dataset_store.write_candidate(
-                plan.account_id,
-                plan.projection_id,
-                rows,
-                logical_digest=digest,
-                table_names=CURRENT_PROJECTION_TABLES,
-            )
         except (ProjectionDatasetError, MessageProjectionMaterializationError, ValueError) as exc:
             self._best_effort_fail(plan, str(exc))
             raise MessageProjectionMaterializationError(str(exc)) from exc
@@ -174,16 +162,142 @@ class MessageDeltaProjectionService:
         self.foundation.validate_candidate(
             plan.account_id,
             plan.projection_id,
-            logical_digest=digest,
+            logical_digest=built.logical_digest,
         )
         return _result(
             plan,
             events,
-            rows,
-            digest,
-            duplicate_events_ignored=duplicates,
-            row_counts=dict(write_result.row_counts),
+            built.row_counts,
+            built.logical_digest,
+            duplicate_events_ignored=built.duplicate_events_ignored,
         )
+
+    @contextmanager
+    def _staging(self, plan: ProjectionPlan) -> Iterator[Path]:
+        """Give a private work directory, clearing what a killed process left there."""
+        path = (
+            self.projection_store.candidate_data_dir(plan.account_id, plan.projection_id)
+            / "staging"
+        )
+        shutil.rmtree(path, ignore_errors=True)
+        path.mkdir(mode=0o700)
+        try:
+            yield path
+        finally:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def _build(
+        self,
+        plan: ProjectionPlan,
+        events: Sequence[GmailHistoryEvent],
+        staging: Path,
+        *,
+        predecessor: str | None,
+        start_history_id: str,
+    ) -> _BuiltProjection:
+        """Apply events to a published projection, or to the baseline, one range at a time.
+
+        Messages are independent of each other, so each range of message IDs is reduced alone
+        and only its rows are held in memory. Threads span ranges: what they need from their
+        messages is set aside, then aggregated by range of thread IDs.
+        """
+
+        def source(name: str, columns: Sequence[str] | None = None) -> Iterator[Any]:
+            if predecessor is None:
+                return self.baseline_reader.iter_tables(
+                    plan.baseline_run_id, name, columns=columns
+                )
+            return self.dataset_store.iter_version_tables(
+                plan.account_id, predecessor, name, columns=columns
+            )
+
+        account = self.baseline_reader.read_account(plan.baseline_run_id, plan.account_id)
+        reducer = self._reducer_for(plan)
+        message_ids = {event.message_id for event in events}
+        thread_ids = {event.thread_id for event in events if event.thread_id}
+        for table in source("messages", ("message_id", "thread_id")):
+            message_ids.update(filter(None, table.column("message_id").to_pylist()))
+            thread_ids.update(filter(None, table.column("thread_id").to_pylist()))
+        message_bounds = range_bounds(message_ids, self.range_size)
+        thread_bounds = range_bounds(thread_ids, self.range_size)
+        del message_ids, thread_ids
+
+        events_by_range: dict[int, list[GmailHistoryEvent]] = defaultdict(list)
+        for event in events:
+            events_by_range[bisect_right(message_bounds, event.message_id)].append(event)
+        thread_events: dict[int, list[GmailHistoryEvent]] = defaultdict(list)
+        for event in events:
+            if event.thread_id:
+                thread_events[bisect_right(thread_bounds, event.thread_id)].append(event)
+
+        projected_at = projection_time((), [event.observed_at for event in events])
+        duplicates = 0
+        directory = staging / "normalized"
+        with ExitStack() as stack:
+            spills: dict[str, TableSpill] = {}
+            for name in MESSAGE_PROJECTION_TABLES:
+                spills[name] = stack.enter_context(
+                    TableSpill(staging / name, "message_id", message_bounds)
+                )
+                for table in source(name):
+                    spills[name].add(table)
+            members, participants, previous = (
+                stack.enter_context(TableSpill(staging / name, "thread_id", thread_bounds))
+                for name in ("thread_members", "thread_participants", "previous_threads")
+            )
+            if predecessor is not None:
+                for table in source("threads"):
+                    previous.add(table)
+            writer = stack.enter_context(ProjectionTableWriter(plan.account_id, directory))
+
+            for index in range(len(message_bounds) + 1):
+                prepared = self._prepare_deltas(
+                    plan,
+                    account,
+                    events_by_range.get(index, ()),
+                    start_history_id=start_history_id,
+                )
+                rows, ignored = reducer.reduce(
+                    {name: decode_rows(spill.read(index)) for name, spill in spills.items()},
+                    prepared,
+                )
+                duplicates += ignored
+                writer.write(rows)
+                if rows["messages"]:
+                    projected_at = max(projected_at, projection_time(rows["messages"], ()))
+                members.add(thread_members(rows["messages"]))
+                participants.add(
+                    thread_participants(rows["messages"], rows["message_recipients"])
+                )
+
+            for index in range(len(thread_bounds) + 1):
+                writer.write(
+                    {
+                        "threads": recompute_threads(
+                            plan.account_id,
+                            decode_rows(members.read(index)),
+                            decode_rows(participants.read(index)),
+                            thread_events.get(index, ()),
+                            previous_threads=decode_rows(previous.read(index)),
+                            projected_at=projected_at,
+                        )
+                    }
+                )
+        return _BuiltProjection(
+            directory=directory,
+            row_counts=writer.row_counts,
+            logical_digest=projection_tables_digest(directory),
+            duplicate_events_ignored=duplicates,
+        )
+
+    def _candidate_digest(self, plan: ProjectionPlan) -> str:
+        return projection_tables_digest(
+            self.dataset_store.candidate_tables_dir(plan.account_id, plan.projection_id)
+        )
+
+    def _candidate_row_counts(self, plan: ProjectionPlan) -> Mapping[str, int]:
+        manifest = self.dataset_store.read_candidate_manifest(plan.account_id, plan.projection_id)
+        return cast(Mapping[str, int], (manifest or {}).get("row_counts", {}))
 
     def _extended_projection(self, plan: ProjectionPlan) -> str | None:
         """Return the published projection this plan extends, None to start from baseline."""
@@ -223,15 +337,7 @@ class MessageDeltaProjectionService:
         )
         if manifest is None:
             return None
-        rows = self.dataset_store.read_candidate(
-            plan.account_id,
-            plan.projection_id,
-            table_names=CURRENT_PROJECTION_TABLES,
-        )
-        digest = logical_projection_digest(
-            rows,
-            table_names=CURRENT_PROJECTION_TABLES,
-        )
+        digest = self._candidate_digest(plan)
         recorded_digest = manifest.get("logical_digest")
         if not isinstance(recorded_digest, str) or recorded_digest != digest:
             self._best_effort_fail(
@@ -249,7 +355,7 @@ class MessageDeltaProjectionService:
         return _result(
             plan,
             events,
-            rows,
+            self._candidate_row_counts(plan),
             digest,
             duplicate_events_ignored=_duplicate_count(events),
         )
@@ -262,24 +368,14 @@ class MessageDeltaProjectionService:
         start_history_id: str,
     ) -> str:
         """Recompute the target projection logically from the immutable normalized baseline."""
-        baseline = self.baseline_reader.read(plan.baseline_run_id, plan.account_id)
-        prepared = self._prepare_deltas(
-            plan,
-            baseline.account,
-            events,
-            start_history_id=start_history_id,
-        )
-        rows, _ = self._reducer_for(plan).reduce(baseline.tables, prepared)
-        rows["threads"] = recompute_threads(
-            plan.account_id,
-            rows["messages"],
-            rows["message_recipients"],
-            events,
-        )
-        return logical_projection_digest(
-            rows,
-            table_names=CURRENT_PROJECTION_TABLES,
-        )
+        with self._staging(plan) as staging:
+            return self._build(
+                plan,
+                events,
+                staging,
+                predecessor=None,
+                start_history_id=start_history_id,
+            ).logical_digest
 
     def _prepare_deltas(
         self,
@@ -448,11 +544,10 @@ def _validate_event(
 def _result(
     plan: ProjectionPlan,
     events: Sequence[GmailHistoryEvent],
-    rows: dict[str, list[dict[str, Any]]],
+    row_counts: Mapping[str, int],
     digest: str,
     *,
     duplicate_events_ignored: int,
-    row_counts: dict[str, int] | None = None,
 ) -> MessageProjectionResult:
     unique: dict[str, GmailHistoryEvent] = {}
     for event in events:
@@ -472,8 +567,7 @@ def _result(
             for event in unique.values()
         ),
         logical_digest=digest,
-        row_counts=row_counts
-        or {name: len(rows[name]) for name in CURRENT_PROJECTION_TABLES},
+        row_counts=dict(row_counts),
         labels_added=sum(
             event.event_type is GmailHistoryEventType.LABEL_ADDED
             for event in unique.values()

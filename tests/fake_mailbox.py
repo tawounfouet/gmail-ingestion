@@ -140,7 +140,8 @@ class FakeMailbox:
         ]
         return {
             "messages": [
-                {"id": item, "threadId": f"t-{item}"} for item in (*visible, *self.phantom_ids)
+                {"id": item, "threadId": self.stored.get(item, {}).get("threadId", f"t-{item}")}
+                for item in (*visible, *self.phantom_ids)
             ]
         }
 
@@ -194,6 +195,7 @@ class Workspace:
         self.receipts = LocalHistoryReceiptStore(root / "control")
         self.projections = LocalProjectionStore(root / "control")
         self.waits: list[float] = []
+        self.range_size = 1000
 
     def client(self, **_: Any) -> Any:
         return self.mailbox
@@ -255,11 +257,13 @@ class Workspace:
         ).run(**options)
 
     def project(self, baseline: UUID, *deltas: UUID, **options: Any) -> Any:
-        return ProjectCurrentState(
+        projector = ProjectCurrentState(
             self.artifacts,
             self.projections,
             receipt_store=self.receipts,
-        ).run(
+        )
+        projector.materializer.range_size = self.range_size
+        return projector.run(
             account_id=ACCOUNT_ID,
             baseline_run_id=baseline,
             baseline_dataset_version=str(baseline),

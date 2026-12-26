@@ -11,20 +11,25 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
-from typing import Any, cast
+from types import TracebackType
+from typing import Any, Self, cast
 from uuid import UUID
 
 from pyingestkit.artifacts.base import ArtifactStore
 from pyingestkit.core.exceptions import StorageError
 
 from gmail_ingestion.domain import GmailAccount
+from gmail_ingestion.projection.digest import streamed_projection_digest
 from gmail_ingestion.projection.message_delta import (
+    CURRENT_PROJECTION_TABLES,
     MESSAGE_PROJECTION_TABLES,
     PROJECTION_REDUCER_VERSION,
 )
 from gmail_ingestion.schemas import NORMALIZED_SCHEMA_VERSION, TABLE_CONTRACTS, TABLE_SORT_KEYS
 
 from .projection_store import LocalProjectionStore, ProjectionStoreError
+
+_ROWS_PER_CHUNK = 16384
 
 
 class ProjectionDatasetError(RuntimeError):
@@ -90,6 +95,18 @@ class NormalizedBaselineReader:
         return ProjectionBaseline(account=account, tables=tables)
 
     def _read_table(self, run_id: UUID, table_name: str) -> list[dict[str, Any]]:
+        return [
+            row for table in self.iter_tables(run_id, table_name) for row in decode_rows(table)
+        ]
+
+    def iter_tables(
+        self,
+        run_id: UUID,
+        table_name: str,
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> Iterator[Any]:
+        """Yield a baseline table as Arrow chunks, whichever layout it was written with."""
         primary_path = f"candidate/normalized/{table_name}.parquet"
         fallback_path = f"normalized/{table_name}.parquet"
         try:
@@ -106,11 +123,12 @@ class NormalizedBaselineReader:
                     )
                 )
             except StorageError:
-                return self._read_segmented_table(run_id, table_name)
+                yield from self._iter_segments(
+                    run_id, table_name, max_rows_per_batch=_ROWS_PER_CHUNK, columns=columns
+                )
+                return
         pa = importlib.import_module("pyarrow")
-        pq = importlib.import_module("pyarrow.parquet")
-        table = pq.read_table(pa.BufferReader(raw))
-        return _decode_rows(table)
+        yield from _iter_parquet(pa.BufferReader(raw), columns)
 
     def iter_verified_segmented_table(
         self,
@@ -127,6 +145,19 @@ class NormalizedBaselineReader:
         before committing an output artifact. This method never collects the
         entire baseline table in a single Python list.
         """
+        for table in self._iter_segments(
+            run_id, table_name, max_rows_per_batch=max_rows_per_batch
+        ):
+            yield decode_rows(table)
+
+    def _iter_segments(
+        self,
+        run_id: UUID,
+        table_name: str,
+        *,
+        max_rows_per_batch: int,
+        columns: Sequence[str] | None = None,
+    ) -> Iterator[Any]:
         if table_name not in TABLE_CONTRACTS:
             raise ProjectionDatasetError("Unknown normalized baseline table")
         if not isinstance(max_rows_per_batch, int) or isinstance(
@@ -168,7 +199,6 @@ class NormalizedBaselineReader:
             raise ProjectionDatasetError("Segmented baseline frontier metadata is invalid")
 
         pa = importlib.import_module("pyarrow")
-        pq = importlib.import_module("pyarrow.parquet")
         rows_read = 0
         for index in range(total):
             prefix = f"segments/{index:08d}"
@@ -209,14 +239,12 @@ class NormalizedBaselineReader:
                 )
 
             observed_segment_rows = 0
-            parquet = pq.ParquetFile(pa.BufferReader(raw))
-            for batch in parquet.iter_batches(batch_size=max_rows_per_batch):
-                decoded = _decode_rows(pa.Table.from_batches([batch]))
-                if not decoded:
-                    continue
-                observed_segment_rows += len(decoded)
-                rows_read += len(decoded)
-                yield decoded
+            for table in _iter_parquet(
+                pa.BufferReader(raw), columns, batch_size=max_rows_per_batch
+            ):
+                observed_segment_rows += table.num_rows
+                rows_read += table.num_rows
+                yield table
 
             if observed_segment_rows != evidence["row_counts"].get(table_name):
                 raise ProjectionDatasetError(
@@ -227,17 +255,6 @@ class NormalizedBaselineReader:
             raise ProjectionDatasetError(
                 f"Segmented baseline total row count mismatch for {table_name}"
             )
-
-    def _read_segmented_table(
-        self,
-        run_id: UUID,
-        table_name: str,
-    ) -> list[dict[str, Any]]:
-        """Existing eager API backed by the same verified streaming reader."""
-        rows: list[dict[str, Any]] = []
-        for chunk in self.iter_verified_segmented_table(run_id, table_name):
-            rows.extend(chunk)
-        return rows
 
 
 class LocalProjectionDatasetStore:
@@ -269,19 +286,8 @@ class LocalProjectionDatasetStore:
         pq = importlib.import_module("pyarrow.parquet")
 
         for name in table_names:
-            contract = TABLE_CONTRACTS[name]
             rows = normalized[name]
-            schema = pa.schema(
-                [
-                    pa.field(
-                        field.name,
-                        _arrow_type(pa, field.type),
-                        nullable=field.nullable,
-                    )
-                    for field in contract.fields
-                ]
-            )
-            table = pa.Table.from_pylist(rows, schema=schema)
+            table = pa.Table.from_pylist(rows, schema=_arrow_schema(name))
             path = normalized_dir / f"{name}.parquet"
             temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
             try:
@@ -296,24 +302,76 @@ class LocalProjectionDatasetStore:
             paths[name] = path
 
         row_counts = {name: len(normalized[name]) for name in table_names}
+        manifest_path = self._write_manifest(
+            account_id,
+            projection_id,
+            row_counts,
+            logical_digest=logical_digest,
+        )
+        return ProjectionDatasetWriteResult(
+            table_paths=paths,
+            manifest_path=manifest_path,
+            row_counts=row_counts,
+        )
+
+    def publish_candidate(
+        self,
+        account_id: str,
+        projection_id: str,
+        built: Path,
+        row_counts: Mapping[str, int],
+        *,
+        logical_digest: str,
+    ) -> None:
+        """Move tables built by ``ProjectionTableWriter`` into place, manifest last."""
+        root = self.projection_store.candidate_data_dir(account_id, projection_id)
+        normalized_dir = root / "normalized"
+        normalized_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for name in row_counts:
+            os.replace(built / f"{name}.parquet", normalized_dir / f"{name}.parquet")
+        self._write_manifest(account_id, projection_id, row_counts, logical_digest=logical_digest)
+
+    def _write_manifest(
+        self,
+        account_id: str,
+        projection_id: str,
+        row_counts: Mapping[str, int],
+        *,
+        logical_digest: str,
+    ) -> Path:
         manifest = {
             "projection_schema_version": "1",
             "normalized_schema_version": NORMALIZED_SCHEMA_VERSION,
             "account_id": account_id,
             "projection_id": projection_id,
             "reducer_version": PROJECTION_REDUCER_VERSION,
-            "tables": list(table_names),
-            "row_counts": row_counts,
+            "tables": list(row_counts),
+            "row_counts": dict(row_counts),
             "logical_digest": logical_digest,
             "status": "CANDIDATE",
         }
-        manifest_path = root / "projection-data.json"
-        _write_atomic_json(manifest_path, manifest)
-        return ProjectionDatasetWriteResult(
-            table_paths=paths,
-            manifest_path=manifest_path,
-            row_counts=row_counts,
+        path = (
+            self.projection_store.candidate_data_dir(account_id, projection_id)
+            / "projection-data.json"
         )
+        _write_atomic_json(path, manifest)
+        return path
+
+    def candidate_tables_dir(self, account_id: str, projection_id: str) -> Path:
+        """Where the Parquet tables of a candidate live."""
+        return self.projection_store.candidate_data_dir(account_id, projection_id) / "normalized"
+
+    def iter_version_tables(
+        self,
+        account_id: str,
+        projection_id: str,
+        table_name: str,
+        *,
+        columns: Sequence[str] | None = None,
+    ) -> Iterator[Any]:
+        """Yield one table of a promoted projection as Arrow chunks."""
+        root = self.projection_store.version_data_dir(account_id, projection_id)
+        yield from _iter_parquet(_table_path(root / "normalized", table_name), columns)
 
     def read_candidate(
         self,
@@ -360,6 +418,135 @@ class LocalProjectionDatasetStore:
         return _read_projection_tables(root, table_names)
 
 
+class ProjectionTableWriter:
+    """Write projected tables range by range, in canonical order."""
+
+    def __init__(self, account_id: str, directory: Path) -> None:
+        directory.mkdir(parents=True, mode=0o700)
+        self.account_id = account_id
+        self.directory = directory
+        self.row_counts = dict.fromkeys(CURRENT_PROJECTION_TABLES, 0)
+        self._writers: dict[str, Any] = {}
+
+    def __enter__(self) -> Self:
+        pq = importlib.import_module("pyarrow.parquet")
+        for name in self.row_counts:
+            path = self.directory / f"{name}.parquet"
+            path.touch(mode=0o600)
+            self._writers[name] = pq.ParquetWriter(path, _arrow_schema(name))
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        for writer in self._writers.values():
+            writer.close()
+
+    def write(self, tables: Mapping[str, Sequence[Mapping[str, Any]]]) -> None:
+        """Validate and append the complete rows of one range of messages, or of threads."""
+        pa = importlib.import_module("pyarrow")
+        validated = _validate_projection_tables(
+            self.account_id, tables, table_names=tuple(tables)
+        )
+        for name, rows in validated.items():
+            if rows:
+                self._writers[name].write_table(
+                    pa.Table.from_pylist(rows, schema=_arrow_schema(name))
+                )
+                self.row_counts[name] += len(rows)
+
+
+def thread_members(messages: Sequence[Mapping[str, Any]]) -> Any:
+    """Keep what thread aggregation needs from messages, as an Arrow table."""
+    return _select(
+        "messages",
+        messages,
+        (
+            "account_id",
+            "message_id",
+            "thread_id",
+            "history_id",
+            "internal_date",
+            "snippet",
+            "has_attachments",
+        ),
+    )
+
+
+def thread_participants(
+    messages: Sequence[Mapping[str, Any]],
+    recipients: Sequence[Mapping[str, Any]],
+) -> Any:
+    """Keep recipient addresses with the thread of their message, as an Arrow table."""
+    pa = importlib.import_module("pyarrow")
+    threads = {row["message_id"]: row["thread_id"] for row in messages}
+    table = _select(
+        "message_recipients", recipients, ("account_id", "message_id", "email_address")
+    )
+    return table.append_column(
+        "thread_id", pa.array([threads[row["message_id"]] for row in recipients], pa.string())
+    )
+
+
+def _select(name: str, rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> Any:
+    pa = importlib.import_module("pyarrow")
+    schema = _arrow_schema(name)
+    return pa.table(
+        {
+            column: pa.array([row.get(column) for row in rows], schema.field(column).type)
+            for column in columns
+        }
+    )
+
+
+def projection_tables_digest(directory: Path) -> str:
+    """Compute the logical digest of Current tables from their files, chunk by chunk."""
+    return streamed_projection_digest(
+        lambda name: (
+            row
+            for table in _iter_parquet(_table_path(directory, name), batch_size=2048)
+            for row in decode_rows(table)
+        ),
+        table_names=CURRENT_PROJECTION_TABLES,
+    )
+
+
+def _iter_parquet(
+    source: Any,
+    columns: Sequence[str] | None = None,
+    *,
+    batch_size: int = _ROWS_PER_CHUNK,
+) -> Iterator[Any]:
+    pa = importlib.import_module("pyarrow")
+    pq = importlib.import_module("pyarrow.parquet")
+    with pq.ParquetFile(source) as parquet:
+        for batch in parquet.iter_batches(
+            batch_size=batch_size, columns=None if columns is None else list(columns)
+        ):
+            if batch.num_rows:
+                yield pa.Table.from_batches([batch])
+
+
+def _table_path(directory: Path, name: str) -> Path:
+    path = directory / f"{name}.parquet"
+    if not path.is_file():
+        raise ProjectionDatasetError(f"Missing projected table {name!r}")
+    return path
+
+
+def _arrow_schema(name: str) -> Any:
+    pa = importlib.import_module("pyarrow")
+    return pa.schema(
+        [
+            pa.field(field.name, _arrow_type(pa, field.type), nullable=field.nullable)
+            for field in TABLE_CONTRACTS[name].fields
+        ]
+    )
+
+
 def _read_data_manifest(root: Path) -> Mapping[str, Any]:
     try:
         payload = json.loads((root / "projection-data.json").read_text(encoding="utf-8"))
@@ -378,19 +565,19 @@ def _read_projection_tables(
     pq = importlib.import_module("pyarrow.parquet")
     result: dict[str, list[dict[str, Any]]] = {}
     for name in table_names:
-        path = root / "normalized" / f"{name}.parquet"
-        if not path.is_file():
-            raise ProjectionDatasetError(f"Missing projected table {name!r}")
-        result[name] = _decode_rows(pq.read_table(pa.BufferReader(path.read_bytes())))
+        path = _table_path(root / "normalized", name)
+        result[name] = decode_rows(pq.read_table(pa.BufferReader(path.read_bytes())))
     return result
 
 
-def _decode_rows(table: Any) -> list[dict[str, Any]]:
+def decode_rows(table: Any | None) -> list[dict[str, Any]]:
     """Convert an Arrow table to rows, faster than ``to_pylist`` on UTC timestamps.
 
     Without pytz installed, pyarrow retries importing it for every single timestamp, which
     took most of the projection time.
     """
+    if table is None:
+        return []
     pa = importlib.import_module("pyarrow")
     names = table.column_names
     columns = []

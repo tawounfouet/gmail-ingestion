@@ -209,7 +209,7 @@ def test_decoded_rows_equal_the_arrow_conversion() -> None:
 
     import pyarrow as pa
 
-    from gmail_ingestion.persistence.projection_dataset_store import _decode_rows
+    from gmail_ingestion.persistence.projection_dataset_store import decode_rows
 
     table = pa.table(
         {
@@ -222,7 +222,7 @@ def test_decoded_rows_equal_the_arrow_conversion() -> None:
         }
     )
 
-    rows = _decode_rows(table)
+    rows = decode_rows(table)
 
     assert rows == table.to_pylist()
     assert rows[0]["when"].isoformat() == "2026-01-02T03:04:05.678901+00:00"

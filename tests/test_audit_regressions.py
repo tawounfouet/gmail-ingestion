@@ -556,6 +556,7 @@ def test_current_matches_the_mailbox_after_random_activity(tmp_path: Path, seed:
     """Current equals the live mailbox after every run, interrupted runs included."""
     rng = random.Random(seed)
     ws = _workspace(tmp_path, *(message(f"m{index}") for index in range(4)))
+    ws.range_size = 1 + seed % 3
     box = ws.mailbox
     baseline = ws.baseline()
     clock = 100
