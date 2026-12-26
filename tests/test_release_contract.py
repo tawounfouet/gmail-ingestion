@@ -19,6 +19,6 @@ def test_projection_alpha_preserves_frozen_ingestion_contracts() -> None:
 
     requirements = requires("gmail-ingestion") or []
     assert any(
-        "pyingestkit @ git+https://github.com/tawounfouet/pyingestkit.git@v2.1.0" in item
+        "pyingestkit==2.1.0" in item
         for item in requirements
     )

@@ -34,20 +34,30 @@ The project follows Semantic Versioning with pre-release milestones during the p
 - A message that Gmail reported but answered 404 for no longer blocks `project`. The new `unavailable_messages` output counts them, and no deletion is invented.
 - Current keeps the Spam/Trash scope of its baseline snapshot: by default, spam never enters, trashed messages leave, and restored messages come back.
 - `project --replace-baseline` replaces a Current built from another baseline, which is required after an expired cursor.
-- Reading persisted timestamps is about 30 times faster; projecting one message onto 8,000 takes about a third of the previous time.
+- `project` works on 1,000 messages at a time instead of loading the mailbox: on 8,000 messages, peak memory goes from 553 MB to 201 MB and hardly grows with the mailbox. Work files are private and removed at the end.
+- Projecting one message onto 8,000 takes about half the previous time.
+
+### Changed: date ranges
+
+- `--after`, `--before` and `--last-days` now mean midnight in `--timezone`, UTC by default. Bounds are sent to Gmail in seconds; as plain dates, Gmail read them as midnight Pacific time, seven or eight hours after midnight UTC.
+
+### Changed: packaging
+
+- PyIngestKit 2.1.0 is installed from PyPI instead of its Git tag. The code is identical.
+- `.env.example` is removed: no code ever read these variables.
 
 ### Upgrade notes
 
 - No schema version, OAuth scope or persisted artifact format is withdrawn.
 - A Current State promoted by an earlier release is recomputed from its baseline by the next projection.
 - `bootstrap-baseline` refuses to resume or reuse a baseline written by another connector version, as before. A completed baseline stays usable by `project`.
+- A date-range run started by an earlier release cannot be resumed, because its bounds would change: start a new run.
 - Text bodies missing from older snapshots are recovered only by a new snapshot.
 - Restorations from Spam or Trash processed by older releases have no captured RAW; only a new snapshot brings those messages back.
 
 ### Known limits
 
-- `project` still loads the whole mailbox in memory.
-- `--after` and `--before` are passed to Gmail as calendar dates, whose time zone Gmail decides.
+- `project` still reads the whole mailbox twice, to prove that the incremental result equals a full rebuild. It needs temporary disk space for one decoded copy of the tables.
 - Stable 0.5.0 remains blocked pending real-mailbox qualification, including an interrupted run.
 
 ## 0.5.0rc7 - Indexed Current State Projection
